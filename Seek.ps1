@@ -261,6 +261,8 @@ $nic2 = @{
  'AdaptiveIFS'=0; 'LogLinkStateEvent'=16; 'AutoDisableGigabit'=0; 'ShutdownWakeOnLan'=0; 'WakeOnMagicPacketFromS5'=0
  'GreenEthernet'=0; 'FatChannelIntolerant'=0
  '*UDPChecksumOffloadIPv4'=0; '*UDPChecksumOffloadIPv6'=0
+ '*TCPChecksumOffloadIPv4'=0; '*TCPChecksumOffloadIPv6'=0; '*LsoV2IPv4'=0; '*LsoV2IPv6'=0
+ '*ARPOffload'=0; '*NSOffload'=0; '*InterruptModeration'=0; '*EEE'=0; '*FlowControl'=0; '*UdpRsc'=0
 }
 foreach ($a in $adapters) {
     foreach ($p in Get-NetAdapterAdvancedProperty -Name $a.Name -AllProperties -EA SilentlyContinue) {
@@ -286,7 +288,9 @@ $net = @(
  'teredo set state disabled|teredo set state default',
  '6to4 set state disabled|6to4 set state default',
  'isatap set state disabled|isatap set state default',
- 'tcp set security mpp=disabled profiles=disabled|tcp set security mpp=enabled profiles=enabled'
+ 'tcp set security mpp=disabled profiles=disabled|tcp set security mpp=enabled profiles=enabled',
+ 'udp set global uro=disabled|udp set global uro=default',
+ 'udp set global uso=disabled|udp set global uso=default'
 )
 foreach ($pair in $net) {
     $do, $undoCmd = $pair -split '\|'
@@ -309,6 +313,8 @@ Import-Reg @'
 EnableDca=d:1
 KeepAliveTime=d:300000
 MaxHashTableSize=d:65536
+TcpTimedWaitDelay=d:30
+MaxUserPort=d:65534
 [HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters]
 DisabledComponents=d:32
 [HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\ServiceProvider]
@@ -353,7 +359,8 @@ DisableHTTPPrinting=d:1
 Sec 'Per-NIC net (Interface/NetBT/PnP)'
 foreach ($a in $adapters) {
     $g = $a.InterfaceGuid
-    Set-Many "$svc\Tcpip\Parameters\Interfaces\$g" @{ PerformRouterDiscovery=0; RegistrationEnabled=0; EnableAdapterDomainNameRegistration=0; DisableDynamicUpdate=1 }
+    Set-Many "$svc\Tcpip\Parameters\Interfaces\$g" @{ PerformRouterDiscovery=0; RegistrationEnabled=0; EnableAdapterDomainNameRegistration=0; DisableDynamicUpdate=1
+                                                      TcpAckFrequency=1; TCPNoDelay=1; TcpDelAckTicks=0 }
     Set-Reg "$svc\NetBT\Parameters\Interfaces\Tcpip_$g" NetbiosOptions 2
     $cls = Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -EA SilentlyContinue |
            Where-Object { (Get-ItemProperty -LiteralPath $_.PSPath -EA SilentlyContinue).NetCfgInstanceId -eq $g }
@@ -364,6 +371,8 @@ Sec 'UDP / network routes (extra)'
 Import-Reg @'
 [HKLM:\SYSTEM\CurrentControlSet\Services\AFD\Parameters]
 DefaultReceiveWindow=d:131072
+FastSendDatagramThreshold=d:1500
+FastCopyReceiveThreshold=d:1500
 [HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters]
 EnableMDNS=d:0
 '@
@@ -422,6 +431,19 @@ foreach ($root in 'USB', 'HID') {
 
 Sec 'Input/UI/GameBar'
 Import-Reg @'
+[HKCU:\Software\Microsoft\Multimedia\Audio]
+UserDuckingPreference=d:3
+[HKCU:\Control Panel\Mouse]
+MouseSpeed=s:0
+MouseThreshold1=s:0
+MouseThreshold2=s:0
+[HKCU:\Control Panel\Keyboard]
+KeyboardDelay=s:0
+KeyboardSpeed=s:31
+[HKLM:\SYSTEM\CurrentControlSet\Services\mouclass\Parameters]
+MouseDataQueueSize=d:10
+[HKLM:\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters]
+KeyboardDataQueueSize=d:a
 [HKCU:\Control Panel\Desktop]
 ForegroundLockTimeout=d:0
 LowLevelHooksTimeout=d:1000
@@ -538,6 +560,12 @@ MiracastPerfTrackGraphicsLatency=d:1
 MonitorLatencyTolerance=d:1
 MonitorRefreshLatencyTolerance=d:1
 TransitionLatency=d:1
+[HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl]
+Win32PrioritySeparation=d:26
+[HKLM:\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling]
+PowerThrottlingOff=d:1
+[HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers]
+HwSchMode=d:2
 '@
 foreach ($root in 'SCSI', 'PCI') {
     foreach ($dev in Get-ChildItem -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Enum\$root" -EA SilentlyContinue) {
@@ -548,6 +576,8 @@ foreach ($root in 'SCSI', 'PCI') {
     }
 }
 Set-Bcd tscsyncpolicy enhanced
+Set-Bcd disabledynamictick yes
+Set-Bcd useplatformclock false
 
 # ---------- 5) MMCSS / Game scheduler ----------
 Sec 'MMCSS / Game scheduler'
@@ -555,9 +585,17 @@ Import-Reg @'
 [HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile]
 AlwaysOn=d:1
 NoLazyMode=d:1
+NetworkThrottlingIndex=d:-1
+SystemResponsiveness=d:0
 [HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games]
 Affinity=d:0
 Latency Sensitive=s:True
+GPU Priority=d:8
+Priority=d:6
+Scheduling Category=s:High
+SFIO Priority=s:High
+Background Only=s:False
+Clock Rate=d:10000
 [HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Audio]
 Latency Sensitive=s:True
 [HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Pro Audio]
@@ -591,7 +629,7 @@ foreach ($k in Get-ChildItem -LiteralPath $gcls -EA SilentlyContinue | Where-Obj
 }
 
 Sec 'MSI + Priority per PCI device'
-foreach ($d in @(Get-PnpDevice -PresentOnly -EA SilentlyContinue | Where-Object { $_.InstanceId -like 'PCI\*' -and $_.Class -in 'Display', 'Net', 'USB', 'SCSIAdapter', 'HDC' })) {
+foreach ($d in @(Get-PnpDevice -PresentOnly -EA SilentlyContinue | Where-Object { $_.InstanceId -like 'PCI\*' -and $_.Class -in 'Display', 'Net', 'USB', 'SCSIAdapter', 'HDC', 'Media' })) {
     $b = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($d.InstanceId)\Device Parameters\Interrupt Management"
     if (Test-Path -LiteralPath "$b\MessageSignaledInterruptProperties") {
         Set-Reg "$b\MessageSignaledInterruptProperties" MSISupported 1
@@ -616,6 +654,7 @@ $tiers = @(
    'wallpaper32.exe|wallpaper64.exe|RadeonSoftware.exe|qbittorrent.exe|uTorrent.exe|BitTorrent.exe|' +
    'AnyDesk.exe|TeamViewer.exe|TeamViewer_Service.exe|Notion.exe|Obsidian.exe|Evernote.exe|Lightshot.exe|Postman.exe|GitHubDesktop.exe|' +
    'RockstarService.exe|SocialClubHelper.exe|LauncherPatcher.exe|nvsphelper64.exe|NVIDIA Share.exe|AMDRSServ.exe|AMDRSSrcExt.exe|cncmd.exe|iCUE.exe|lghub_updater.exe|lghub_agent.exe|Lively.exe|' +
+   'RazerCentralService.exe|Razer Central.exe|RzSynapse.exe|SteelSeriesGG.exe|SSE3.exe|obs64.exe|obs32.exe|Streamlabs OBS.exe|MSIAfterburner.exe|RTSS.exe|voicemeeter8x64.exe|voicemeeterpro.exe|parsecd.exe|' +
    'MicrosoftStartFeedProvider.exe|WebExperienceHostApp.exe|Copilot.exe|HxOutlook.exe|OneDrive.Sync.Service.exe|GalaxyCommunication.exe|UnrealCEFSubProcess.exe|OriginClientService.exe|EACefSubProcess.exe|UplayService.exe|UbisoftGameLauncher.exe|RiotClientCrashHandler.exe') -split '\|' },
  @{ C=6; I=2; P=5; L = 'Discord.exe|DiscordPTB.exe|DiscordCanary.exe|TeamSpeak.exe|ts3client_win64.exe|ts3client_win32.exe|Mumble.exe' -split '\|' },
  @{ C=3; I=3; P=5; L = 'GTA5.exe|GTA5_Enhanced.exe|PlayGTAV.exe|GTAVLauncher.exe|csrss.exe' -split '\|' }
@@ -665,8 +704,8 @@ if ($cfxIni) {
 # ---------- 8) Services: reduce background work (skips ones the PC does not have) ----------
 Sec 'Background services'
 $svcOff = ('DiagTrack|dmwappushservice|DcpSvc|RetailDemo|MapsBroker|WpcMonSvc|PhoneSvc|SEMgrSvc|WalletService|lfsvc|TrkWks|WMPNetworkSvc|AJRouter|diagsvc|WdiServiceHost|WdiSystemHost|PcaSvc|WerSvc|' +
-           'SharedRealitySvc|spectrum|perceptionsimulation|MixedRealityOpenXRSvc|NcdAutoSetup|SmsRouter|RemoteRegistry|Ndu|lmhosts') -split '\|'
-$svcManual = 'edgeupdate|edgeupdatem|gupdate|gupdatem|AdobeARMservice|AdobeFlashPlayerUpdateSvc|AGMService|AGSService|MozillaMaintenance|GoogleChromeElevationService' -split '\|'
+           'SharedRealitySvc|spectrum|perceptionsimulation|MixedRealityOpenXRSvc|NcdAutoSetup|SmsRouter|RemoteRegistry|Ndu|lmhosts|SysMain') -split '\|'
+$svcManual = 'edgeupdate|edgeupdatem|gupdate|gupdatem|AdobeARMservice|AdobeFlashPlayerUpdateSvc|AGMService|AGSService|MozillaMaintenance|GoogleChromeElevationService|BITS' -split '\|'
 Set-Svc $svcOff 4
 Set-Svc $svcManual 3
 
@@ -992,6 +1031,23 @@ ConfigureWindowsSpotlight=d:2
 IncludeEnterpriseSpotlight=d:0
 [HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer]
 NoInstrumentation=d:1
+[HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceGuard]
+EnableVirtualizationBasedSecurity=d:0
+HypervisorEnforcedCodeIntegrity=d:0
+HVCIMATRequired=d:0
+LsaCfgFlags=d:0
+[HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR]
+AllowGameDVR=d:0
+[HKLM:\SOFTWARE\Policies\Microsoft\Windows\System]
+EnableSmartScreen=d:0
+[HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive]
+DisableFileSyncNGSC=d:1
+[HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy]
+LetAppsRunInBackground=d:2
+[HKLM:\SOFTWARE\Policies\Microsoft\SystemCertificates\AuthRoot]
+DisableRootAutoUpdate=d:1
+[HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU]
+NoAutoRebootWithLoggedOnUsers=d:1
 '@
 
 # ---------- 10) Remove previously created Power Plan + Timer Resolution 0.5ms ----------
