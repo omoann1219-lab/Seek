@@ -1,19 +1,21 @@
 # ===== PC Tuning By Seek | FiveM Low Latency ULTRA (no QoS) =====
 # Quick run (paste into cmd / Win+R / any PowerShell - no need to open Admin yourself, the script asks for it):
 #   powershell -NoP -EP Bypass -C "[Net.ServicePointManager]::SecurityProtocol=3072; irm https://raw.githubusercontent.com/omoann1219-lab/Seek/main/Seek.ps1 | iex"
+# License key   : no longer required (-Key is still accepted but ignored, so old commands keep working)
 # Undo           : use this form instead ->  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/omoann1219-lab/Seek/main/Seek.ps1))) -Undo
 # Keep existing  : same, but use -KeepExisting
 # Old values are saved to the same backup file, everything can be undone with -Undo
 # After a FiveM update (GTAProcess name changes) -> run it again
 # Timer Resolution 0.5ms: installed as Scheduled Task SeekTimerResolution (runs hidden at boot) / no Power Plan
 # SOCD: installed as Scheduled Task SeekSocd (runs hidden at logon) - set key pairs/mode in the $Socd* lines below
-param([switch]$Undo, [switch]$KeepExisting, [switch]$Elevated)
+param([switch]$Undo, [switch]$KeepExisting, [switch]$Elevated, [string]$Key = '')
 
 # ---- Machine checks + auto-elevate to Admin (supports irm|iex / running as a file / pwsh 7 / 32-bit PowerShell) ----
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 $doUndo = ($Undo.IsPresent -or "$env:SEEK" -match 'undo')
 $doKeep = ($KeepExisting.IsPresent -or "$env:SEEK" -match 'keep')
 $env:SEEK = $null
+
 
 if ([Environment]::OSVersion.Version.Major -lt 10) { Write-Host 'This script only works on Windows 10 / 11' -F Red; return }
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { Write-Host 'PowerShell on this PC is restricted (Constrained Language) - cannot run this script' -F Red; return }
@@ -32,7 +34,7 @@ if (-not $isAdmin -or $wrongHost) {
     if (-not $self) { Write-Host 'Cannot elevate automatically: right-click PowerShell > Run as administrator, then paste the command again' -F Red; return }
     $psExe = "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe"
     if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { $psExe = "$env:windir\Sysnative\WindowsPowerShell\v1.0\powershell.exe" }
-    $sw = ''; if ($doUndo) { $sw += ' -Undo' }; if ($doKeep) { $sw += ' -KeepExisting' }
+    $sw = ''; if ($doUndo) { $sw += ' -Undo' }; if ($doKeep) { $sw += ' -KeepExisting' }; if ($Key) { $sw += " -Key `"$Key`"" }
     $sp = @{ FilePath = $psExe; ArgumentList = "-NoProfile -ExecutionPolicy Bypass -NoExit -File `"$self`" -Elevated$sw" }
     if (-not $isAdmin) { $sp.Verb = 'RunAs'; Write-Host 'Requesting Admin rights: click Yes in the window that pops up' -F Cyan }
     try { Start-Process @sp } catch { Write-Host 'Admin request cancelled' -F Yellow }
@@ -107,6 +109,38 @@ function Set-Reg($Path, $Name, $Value, $Type = 'DWord') {
     } catch { if ($added) { $bk.Remove($id) }; $script:skip++ }
 }
 function Set-Many($Path, $Values, $Type = 'DWord') { foreach ($n in $Values.Keys) { Set-Reg $Path $n $Values[$n] $Type } }
+# Sets Name=Value under [Section] in an existing ini file (e.g. citizenfx.ini), backed up like Set-Reg for -Undo.
+function Set-Ini($Path, $Section, $Name, $Value) {
+    $id = "ini|$Path|$Section|$Name"
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { $script:skip++; return }
+        $lines = New-Object System.Collections.Generic.List[string]
+        (Get-Content -LiteralPath $Path -Encoding UTF8 -EA Stop) | ForEach-Object { $lines.Add($_) }
+        $secStart = -1; $secEnd = $lines.Count
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i].Trim() -match '^\[(.+)\]$') {
+                if ($secStart -ge 0) { $secEnd = $i; break }
+                if ($Matches[1] -eq $Section) { $secStart = $i }
+            }
+        }
+        $lineIdx = -1
+        if ($secStart -ge 0) {
+            for ($i = $secStart + 1; $i -lt $secEnd; $i++) {
+                $kv = $lines[$i] -split '=', 2
+                if ($kv.Count -eq 2 -and $kv[0].Trim() -eq $Name) { $lineIdx = $i; break }
+            }
+        }
+        $had = ($lineIdx -ge 0); $old = $null
+        if ($had) { $old = ($lines[$lineIdx] -split '=', 2)[1] }
+        if ($doKeep -and $had -and -not $bk.ContainsKey($id)) { $script:kept++; return }
+        if (-not $bk.ContainsKey($id)) { $bk[$id] = @{ Had = $had; Value = $old } }
+        if ($had) { $lines[$lineIdx] = "$Name=$Value" }
+        elseif ($secStart -ge 0) { $lines.Insert($secStart + 1, "$Name=$Value") }
+        else { $lines.Add(''); $lines.Add("[$Section]"); $lines.Add("$Name=$Value") }
+        Set-Content -LiteralPath $Path -Value $lines -Encoding UTF8 -EA Stop
+        $script:ok++
+    } catch { $script:skip++ }
+}
 function Set-Svc($Names, $Start) {
     foreach ($n in $Names) { if (Test-Path -LiteralPath "$svc\$n") { Set-Reg "$svc\$n" Start $Start } }
 }
@@ -164,6 +198,29 @@ if ($doUndo) {
                                 if ($kk -and -not $kk.GetValueNames() -and -not $kk.GetSubKeyNames()) { Remove-Item -LiteralPath $q -EA SilentlyContinue }
                             }
                         }
+                    }
+                }
+                'ini'   {
+                    if (Test-Path -LiteralPath $p[1]) {
+                        $lines = New-Object System.Collections.Generic.List[string]
+                        (Get-Content -LiteralPath $p[1] -Encoding UTF8 -EA Stop) | ForEach-Object { $lines.Add($_) }
+                        $secStart = -1; $secEnd = $lines.Count
+                        for ($i = 0; $i -lt $lines.Count; $i++) {
+                            if ($lines[$i].Trim() -match '^\[(.+)\]$') {
+                                if ($secStart -ge 0) { $secEnd = $i; break }
+                                if ($Matches[1] -eq $p[2]) { $secStart = $i }
+                            }
+                        }
+                        $lineIdx = -1
+                        if ($secStart -ge 0) {
+                            for ($i = $secStart + 1; $i -lt $secEnd; $i++) {
+                                $kv = $lines[$i] -split '=', 2
+                                if ($kv.Count -eq 2 -and $kv[0].Trim() -eq $p[3]) { $lineIdx = $i; break }
+                            }
+                        }
+                        if ($o.Had) { if ($lineIdx -ge 0) { $lines[$lineIdx] = "$($p[3])=$($o.Value)" } }
+                        elseif ($lineIdx -ge 0) { $lines.RemoveAt($lineIdx) }
+                        Set-Content -LiteralPath $p[1] -Value $lines -Encoding UTF8 -EA Stop
                     }
                 }
                 'nic'   { Get-NetAdapterAdvancedProperty -Name $p[1] -AllProperties | Where-Object RegistryKeyword -eq $p[2] | Set-NetAdapterAdvancedProperty -RegistryValue @($o) -NoRestart }
@@ -573,6 +630,37 @@ foreach ($e in $fm) {
         Set-Many "$ifeo\$($e.Name)\PerfOptions" @{ CpuPriorityClass=6; IoPriority=2; PagePriority=5 }
     } else { Set-Reg "$ifeo\$($e.Name)\PerfOptions" PagePriority 5 }
 }
+
+# ---------- 7b) CitizenFX.ini (FiveM game config: input + renderer latency settings) ----------
+Sec 'CitizenFX.ini (FiveM)'
+$cfxIni = Get-ChildItem "$env:LOCALAPPDATA\FiveM" -Recurse -Filter 'citizenfx.ini' -EA SilentlyContinue | Select-Object -First 1
+if ($cfxIni) {
+    # IVPath / SavedBuildNumber / DefaultBuild are left alone: they're machine-specific (GTA V install path)
+    # and version-specific (FiveM's own cached build tracking) - forcing them here could point at the wrong
+    # game folder or pin a stale build after FiveM updates itself.
+    Set-Ini $cfxIni.FullName 'Game'     'UpdateChannel'                'beta'
+    Set-Ini $cfxIni.FullName 'Game'     'PoolSizesIncrease'            '{"TxdStore":26000}'
+    Set-Ini $cfxIni.FullName 'Game'     'PureLevel'                    '2'
+    Set-Ini $cfxIni.FullName 'Input'    'UseRawInput'                  '1'
+    Set-Ini $cfxIni.FullName 'Input'    'DisableMouseSmoothing'        '1'
+    Set-Ini $cfxIni.FullName 'Input'    'DisableControllerDeadzone'    '1'
+    Set-Ini $cfxIni.FullName 'Input'    'LockMouseToWindow'            '1'
+    Set-Ini $cfxIni.FullName 'Input'    'RawInputBufferSize'           '512'
+    Set-Ini $cfxIni.FullName 'Input'    'RawInputBufferFlush'          '1'
+    Set-Ini $cfxIni.FullName 'Input'    'EnableLowLatencyInput'        '1'
+    Set-Ini $cfxIni.FullName 'Input'    'DisableKeyboardDebounce'      '1'
+    Set-Ini $cfxIni.FullName 'Renderer' 'DisableVSync'                 '1'
+    Set-Ini $cfxIni.FullName 'Renderer' 'ForceRenderAheadLimit'        '0'
+    Set-Ini $cfxIni.FullName 'Renderer' 'SwapChainUseWaitableSwapChain' '1'
+    Set-Ini $cfxIni.FullName 'Renderer' 'EnableFramePacing'            '0'
+    Set-Ini $cfxIni.FullName 'Renderer' 'EnableTripleBuffering'        '0'
+    Set-Ini $cfxIni.FullName 'Renderer' 'DisableLatencyLimiter'        '1'
+    Set-Ini $cfxIni.FullName 'Renderer' 'WaitForVBlank'                '0'
+    Set-Ini $cfxIni.FullName 'Renderer' 'ReduceInputLatency'           '1'
+    Set-Ini $cfxIni.FullName 'Renderer' 'ImmediatePresent'             '1'
+    Set-Ini $cfxIni.FullName 'Renderer' 'DisableOcclusionQueries'      '1'
+    Write-Host "  citizenfx.ini: $($cfxIni.FullName)" -F DarkGray
+} else { $script:skip++; Write-Host '  citizenfx.ini not found under %LOCALAPPDATA%\FiveM (run FiveM once first)' -F Yellow }
 
 # ---------- 8) Services: reduce background work (skips ones the PC does not have) ----------
 Sec 'Background services'
