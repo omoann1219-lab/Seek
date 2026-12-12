@@ -1,54 +1,92 @@
-﻿#Requires -RunAsAdministrator
-# ===== ปรับคอม By Seek | FiveM Low Latency ULTRA (ไม่มี QoS) =====
-# ไฟล์นี้ "เพิ่ม" จากไฟล์แรก : ไม่ซ้ำ/ไม่ทับคีย์ที่ไฟล์แรกตั้งไว้ และเก็บค่าเก่าลง backup ตัวเดียวกัน
-# รัน : powershell -ExecutionPolicy Bypass -File .\Seek_FiveM_LowLatency_ULTRA.ps1
-# ย้อน: powershell -ExecutionPolicy Bypass -File .\Seek_FiveM_LowLatency_ULTRA.ps1 -Undo   (ย้อนได้ทั้งไฟล์แรกและไฟล์นี้)
-# ข้ามค่าที่เครื่องมีอยู่แล้ว (ไม่เขียนทับของเดิมในเครื่อง): เติม -KeepExisting
-# FiveM อัปเดต build ใหม่ (ชื่อ GTAProcess เปลี่ยน) -> รันซ้ำอีกรอบ
-# Timer Resolution 0.5ms: ติดตั้งเป็น Scheduled Task ชื่อ SeekTimerResolution (รันซ่อนตอนเปิดเครื่อง) / ไม่มี Power Plan แล้ว
-# SOCD: ติดตั้งเป็น Scheduled Task ชื่อ SeekSocd (รันซ่อนตอนล็อกอิน) - ตั้งค่าคู่ปุ่ม/โหมดที่บรรทัด $Socd* ต้นไฟล์
-param([switch]$Undo, [switch]$KeepExisting)
+# ===== PC Tuning By Seek | FiveM Low Latency ULTRA (no QoS) =====
+# Quick run (paste into cmd / Win+R / any PowerShell - no need to open Admin yourself, the script asks for it):
+#   powershell -NoP -EP Bypass -C "[Net.ServicePointManager]::SecurityProtocol=3072; irm https://raw.githubusercontent.com/omoann1219-lab/Seek/main/Seek.ps1 | iex"
+# License key   : no longer required (-Key is still accepted but ignored, so old commands keep working)
+# Undo           : use this form instead ->  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/omoann1219-lab/Seek/main/Seek.ps1))) -Undo
+# Keep existing  : same, but use -KeepExisting
+# Old values are saved to the same backup file, everything can be undone with -Undo
+# After a FiveM update (GTAProcess name changes) -> run it again
+# Timer Resolution 0.5ms: installed as Scheduled Task SeekTimerResolution (runs hidden at boot) / no Power Plan
+# SOCD: installed as Scheduled Task SeekSocd (runs hidden at logon) - set key pairs/mode in the $Socd* lines below
+param([switch]$Undo, [switch]$KeepExisting, [switch]$Elevated, [string]$Key = '')
 
-# ---- SOCD (กดปุ่มตรงข้ามพร้อมกัน) แก้ตรงนี้ได้ ----
-$SocdPairs  = 'A+D', 'W+S', 'Left+Right', 'Up+Down'   # คู่ปุ่มตรงข้าม ใส่ปุ่มอะไรก็ได้ เช่น 'Q+E', 'Z+X', 'D1+D2'
-$SocdMode   = 'Last'    # Last = ปุ่มที่กดทีหลังชนะ (เหมือน Snap Tap)  |  Neutral = กดสองปุ่มพร้อมกันให้หยุด
-$SocdApps   = '*'       # '*' = ใช้ทุกโปรแกรม  |  หรือเฉพาะเกม เช่น 'GTA5','FiveM*'
-$SocdToggle = 'Scroll'  # ปุ่มเปิด/ปิด SOCD ตอนเล่น (ScrollLock)  ใส่ '' = ไม่ใช้
+# ---- Machine checks + auto-elevate to Admin (supports irm|iex / running as a file / pwsh 7 / 32-bit PowerShell) ----
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+$doUndo = ($Undo.IsPresent -or "$env:SEEK" -match 'undo')
+$doKeep = ($KeepExisting.IsPresent -or "$env:SEEK" -match 'keep')
+$env:SEEK = $null
+
+
+if ([Environment]::OSVersion.Version.Major -lt 10) { Write-Host 'This script only works on Windows 10 / 11' -F Red; return }
+if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { Write-Host 'PowerShell on this PC is restricted (Constrained Language) - cannot run this script' -F Red; return }
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$wrongHost = ($PSVersionTable.PSEdition -eq 'Core') -or ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess)
+if (-not $isAdmin -or $wrongHost) {
+    if ($Elevated) { Write-Host 'Could not get Admin rights: right-click PowerShell > Run as administrator, then paste the command again' -F Red; return }
+    $self = $PSCommandPath
+    if (-not $self) {    # Running via irm|iex: save the script itself to a temp file (UTF-8 BOM) so it can be relaunched as Admin
+        try {
+            $txt = (Get-PSCallStack)[0].Position.StartScriptPosition.GetFullScript()   # full text of the script that iex is running
+            if (-not $txt -or $txt.Length -le 5000) { $txt = $MyInvocation.MyCommand.ScriptBlock.ToString() }
+            if ($txt.Length -gt 5000) { $self = Join-Path $env:TEMP 'SeekTweak.ps1'; [IO.File]::WriteAllText($self, $txt, (New-Object Text.UTF8Encoding $true)) }
+        } catch {}
+    }
+    if (-not $self) { Write-Host 'Cannot elevate automatically: right-click PowerShell > Run as administrator, then paste the command again' -F Red; return }
+    $psExe = "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe"
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { $psExe = "$env:windir\Sysnative\WindowsPowerShell\v1.0\powershell.exe" }
+    $sw = ''; if ($doUndo) { $sw += ' -Undo' }; if ($doKeep) { $sw += ' -KeepExisting' }; if ($Key) { $sw += " -Key `"$Key`"" }
+    $sp = @{ FilePath = $psExe; ArgumentList = "-NoProfile -ExecutionPolicy Bypass -NoExit -File `"$self`" -Elevated$sw" }
+    if (-not $isAdmin) { $sp.Verb = 'RunAs'; Write-Host 'Requesting Admin rights: click Yes in the window that pops up' -F Cyan }
+    try { Start-Process @sp } catch { Write-Host 'Admin request cancelled' -F Yellow }
+    return
+}
+try {    # warn if the elevating account is not the logged-in user (HKCU values and SOCD go to the account running the script)
+    $cu = (Get-CimInstance Win32_ComputerSystem -EA Stop).UserName
+    if ($cu -and $cu -ne "$env:USERDOMAIN\$env:USERNAME") {
+        Write-Host "Warning: the logged-in user is $cu but the script is running as $env:USERDOMAIN\$env:USERNAME - per-user settings and SOCD will be applied to the latter account" -F Yellow
+    }
+} catch {}
+
+# ---- SOCD (opposite keys pressed together) edit here ----
+$SocdPairs  = 'A+D', 'W+S', 'Left+Right', 'Up+Down'   # opposing key pairs, any keys allowed, e.g. 'Q+E', 'Z+X', 'D1+D2'
+$SocdMode   = 'Last'    # Last = the key pressed last wins (like Snap Tap)  |  Neutral = both keys held = nothing moves
+$SocdApps   = '*'       # '*' = all programs  |  or specific games only, e.g. 'GTA5','FiveM*'
+$SocdToggle = 'Scroll'  # key to toggle SOCD on/off while playing (ScrollLock)  '' = none
 
 $dir = "$env:ProgramData\SeekTweak"; $bkFile = "$dir\backup.json"
 New-Item $dir -ItemType Directory -Force | Out-Null
 $bk = @{}
 if (Test-Path $bkFile) {
     try { (Get-Content $bkFile -Raw -Encoding UTF8 -EA Stop | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $bk[$_.Name] = $_.Value } }
-    catch { Write-Host "อ่านไฟล์ backup ไม่ได้ หยุดก่อน: $bkFile" -F Red; return }
+    catch { Write-Host "Cannot read backup file, stopping: $bkFile" -F Red; return }
 }
 function Save-Bk { $bk | ConvertTo-Json -Depth 4 | Set-Content $bkFile -Encoding UTF8 }
 $script:ok = 0; $script:skip = 0; $script:kept = 0; $script:cur = $null; $script:base = 0
 
 function Sec($t) {
-    if ($script:cur) { Write-Host ("  {0,-34} {1,5} ค่า" -f $script:cur, ($script:ok - $script:base)) -F DarkGray }
+    if ($script:cur) { Write-Host ("  {0,-34} {1,5} values" -f $script:cur, ($script:ok - $script:base)) -F DarkGray }
     $script:cur = $t; $script:base = $script:ok
 }
 function To-Ps($k) { $k.Name -replace '^HKEY_LOCAL_MACHINE', 'HKLM:' -replace '^HKEY_CURRENT_USER', 'HKCU:' }
 
-# ถามว่าพร้อมรีสตาร์ทเครื่องไหม : ขึ้นหน้าต่างเด้งให้กด Yes/No (ถ้าเปิดหน้าต่างไม่ได้ จะถามในหน้าจอ PowerShell แทน)
+# Ask whether to restart now: shows a Yes/No popup (if a window cannot be shown, asks in the PowerShell console instead)
 function Ask-Restart {
-    $msg = "ตั้งค่าเสร็จแล้ว ต้องรีสตาร์ทเครื่องเพื่อให้ค่าทั้งหมดมีผล`n`nพร้อมรีสตาร์ทเครื่องตอนนี้เลยไหม?`n(เซฟงาน/ปิดโปรแกรมให้เรียบร้อยก่อนกด Yes)"
+    $msg = "Setup is finished. A restart is required for all settings to take effect.`n`nRestart now?`n(Save your work and close your programs before clicking Yes)"
     try {
         [System.Media.SystemSounds]::Asterisk.Play()
         Add-Type -AssemblyName System.Windows.Forms -EA Stop
         $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
-        $yes = ([System.Windows.Forms.MessageBox]::Show($owner, $msg, 'ปรับคอม By Seek', 'YesNo', 'Question') -eq 'Yes')
+        $yes = ([System.Windows.Forms.MessageBox]::Show($owner, $msg, 'PC Tuning By Seek', 'YesNo', 'Question') -eq 'Yes')
         $owner.Dispose()
     } catch {
-        $yes = ((Read-Host "พร้อมรีสตาร์ทเครื่องเลยไหม? (Y = รีสตาร์ท / N = ไว้ทีหลัง)") -match '^(y|yes)$')
+        $yes = ((Read-Host "Restart now? (Y = restart / N = later)") -match '^(y|yes)$')
     }
     if ($yes) {
-        Write-Host "กำลังรีสตาร์ทเครื่องใน 5 วินาที..." -F Yellow
+        Write-Host "Restarting in 5 seconds..." -F Yellow
         Start-Sleep -Seconds 5
         Restart-Computer -Force
     } else {
-        Write-Host "ยังไม่รีสตาร์ท : ค่าบางตัวจะมีผลหลังรีสตาร์ท อย่าลืมรีสตาร์ทเครื่องเองด้วยนะ" -F Yellow
+        Write-Host "Not restarting yet: some settings only take effect after a restart, so remember to restart the PC yourself" -F Yellow
     }
 }
 
@@ -63,7 +101,7 @@ function Set-Reg($Path, $Name, $Value, $Type = 'DWord') {
                 $old = $k.GetValue($Name, $null, 'DoNotExpandEnvironmentNames'); $kind = "$($k.GetValueKind($Name))"
             }
         }
-        if ($KeepExisting -and $had -and -not $bk.ContainsKey($id)) { $script:kept++; return }
+        if ($doKeep -and $had -and -not $bk.ContainsKey($id)) { $script:kept++; return }
         if (-not $bk.ContainsKey($id)) { $bk[$id] = @{ Value = $old; Kind = $kind }; $added = $true }
         if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force -EA Stop | Out-Null }
         New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType $Type -Force -EA Stop | Out-Null
@@ -71,6 +109,38 @@ function Set-Reg($Path, $Name, $Value, $Type = 'DWord') {
     } catch { if ($added) { $bk.Remove($id) }; $script:skip++ }
 }
 function Set-Many($Path, $Values, $Type = 'DWord') { foreach ($n in $Values.Keys) { Set-Reg $Path $n $Values[$n] $Type } }
+# Sets Name=Value under [Section] in an existing ini file (e.g. citizenfx.ini), backed up like Set-Reg for -Undo.
+function Set-Ini($Path, $Section, $Name, $Value) {
+    $id = "ini|$Path|$Section|$Name"
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { $script:skip++; return }
+        $lines = New-Object System.Collections.Generic.List[string]
+        (Get-Content -LiteralPath $Path -Encoding UTF8 -EA Stop) | ForEach-Object { $lines.Add($_) }
+        $secStart = -1; $secEnd = $lines.Count
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i].Trim() -match '^\[(.+)\]$') {
+                if ($secStart -ge 0) { $secEnd = $i; break }
+                if ($Matches[1] -eq $Section) { $secStart = $i }
+            }
+        }
+        $lineIdx = -1
+        if ($secStart -ge 0) {
+            for ($i = $secStart + 1; $i -lt $secEnd; $i++) {
+                $kv = $lines[$i] -split '=', 2
+                if ($kv.Count -eq 2 -and $kv[0].Trim() -eq $Name) { $lineIdx = $i; break }
+            }
+        }
+        $had = ($lineIdx -ge 0); $old = $null
+        if ($had) { $old = ($lines[$lineIdx] -split '=', 2)[1] }
+        if ($doKeep -and $had -and -not $bk.ContainsKey($id)) { $script:kept++; return }
+        if (-not $bk.ContainsKey($id)) { $bk[$id] = @{ Had = $had; Value = $old } }
+        if ($had) { $lines[$lineIdx] = "$Name=$Value" }
+        elseif ($secStart -ge 0) { $lines.Insert($secStart + 1, "$Name=$Value") }
+        else { $lines.Add(''); $lines.Add("[$Section]"); $lines.Add("$Name=$Value") }
+        Set-Content -LiteralPath $Path -Value $lines -Encoding UTF8 -EA Stop
+        $script:ok++
+    } catch { $script:skip++ }
+}
 function Set-Svc($Names, $Start) {
     foreach ($n in $Names) { if (Test-Path -LiteralPath "$svc\$n") { Set-Reg "$svc\$n" Start $Start } }
 }
@@ -85,7 +155,7 @@ function Set-Bcd($Name, $Value) {
         if ($LASTEXITCODE -eq 0) { $script:ok++ } else { $script:skip++ }
     } catch { $script:skip++ }
 }
-# อ่านบล็อกรูปแบบ  [path]  ตามด้วย  Name=ชนิด:ค่า   (d=DWord  s=String  b=Binary hex)
+# Read blocks in the form  [path]  followed by  Name=type:value   (d=DWord  s=String  b=Binary hex)
 function Import-Reg([string]$Text) {
     $path = $null
     foreach ($line in ($Text -split "\r?\n")) {
@@ -103,11 +173,11 @@ function Import-Reg([string]$Text) {
 
 $svc = 'HKLM:\SYSTEM\CurrentControlSet\Services'
 $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
-$adapters = @(Get-NetAdapter -Physical | Where-Object Status -eq 'Up')
+$adapters = @(Get-NetAdapter -Physical -EA SilentlyContinue | Where-Object Status -eq 'Up')
 $allPhys = @(Get-NetAdapter -Physical -EA SilentlyContinue)
 
 # ---------- UNDO ----------
-if ($Undo) {
+if ($doUndo) {
     foreach ($id in @($bk.Keys)) {
         $p = $id.Split('|'); $o = $bk[$id]
         try {
@@ -130,6 +200,29 @@ if ($Undo) {
                         }
                     }
                 }
+                'ini'   {
+                    if (Test-Path -LiteralPath $p[1]) {
+                        $lines = New-Object System.Collections.Generic.List[string]
+                        (Get-Content -LiteralPath $p[1] -Encoding UTF8 -EA Stop) | ForEach-Object { $lines.Add($_) }
+                        $secStart = -1; $secEnd = $lines.Count
+                        for ($i = 0; $i -lt $lines.Count; $i++) {
+                            if ($lines[$i].Trim() -match '^\[(.+)\]$') {
+                                if ($secStart -ge 0) { $secEnd = $i; break }
+                                if ($Matches[1] -eq $p[2]) { $secStart = $i }
+                            }
+                        }
+                        $lineIdx = -1
+                        if ($secStart -ge 0) {
+                            for ($i = $secStart + 1; $i -lt $secEnd; $i++) {
+                                $kv = $lines[$i] -split '=', 2
+                                if ($kv.Count -eq 2 -and $kv[0].Trim() -eq $p[3]) { $lineIdx = $i; break }
+                            }
+                        }
+                        if ($o.Had) { if ($lineIdx -ge 0) { $lines[$lineIdx] = "$($p[3])=$($o.Value)" } }
+                        elseif ($lineIdx -ge 0) { $lines.RemoveAt($lineIdx) }
+                        Set-Content -LiteralPath $p[1] -Value $lines -Encoding UTF8 -EA Stop
+                    }
+                }
                 'nic'   { Get-NetAdapterAdvancedProperty -Name $p[1] -AllProperties | Where-Object RegistryKeyword -eq $p[2] | Set-NetAdapterAdvancedProperty -RegistryValue @($o) -NoRestart }
                 'bind'  { Enable-NetAdapterBinding -Name $p[1] -ComponentID $p[2] }
                 'off'   { $h = @{ $p[1] = "$o" }; Set-NetOffloadGlobalSetting @h }
@@ -145,29 +238,31 @@ if ($Undo) {
                     else { Set-NetIPInterface -InterfaceAlias $p[1] -AddressFamily IPv4 -InterfaceMetric ([int]$o.Metric) }
                 }
             }
-        } catch { Write-Host "ย้อนไม่ได้: $id" -F Yellow }
+        } catch { Write-Host "Could not undo: $id" -F Yellow }
     }
     netsh int tcp reset | Out-Null
     netsh int udp reset | Out-Null
     netsh int ip set global icmpredirects=enabled sourceroutingbehavior=dontforward | Out-Null
-    $adapters | Restart-NetAdapter
+    if ($adapters) { $adapters | Restart-NetAdapter -EA SilentlyContinue }
     Move-Item $bkFile "$bkFile.old" -Force
-    Write-Host "ย้อนค่าเรียบร้อย (ทั้งไฟล์แรกและ ULTRA) กรุณารีสตาร์ทเครื่อง" -F Green
+    Write-Host "Undo complete (both the first file and ULTRA). Please restart your PC." -F Green
     Ask-Restart
     return
 }
 
-Write-Host "`n   ปรับคอม By Seek  |  FiveM Low Latency ULTRA`n" -F Cyan
+Write-Host "`n   PC Tuning By Seek  |  FiveM Low Latency ULTRA`n" -F Cyan
 try { Enable-ComputerRestore -Drive "$env:SystemDrive\" -EA Stop; Checkpoint-Computer -Description 'SeekTweak ULTRA' -RestorePointType MODIFY_SETTINGS -EA Stop } catch {}
 
-# ---------- 1) การ์ดแลน / Wi-Fi : ค่าเพิ่ม (ไม่ซ้ำไฟล์แรก ไม่มี QoS/VLAN tag) ----------
-Sec 'การ์ดแลน/Wi-Fi (ตามไดรเวอร์)'
+# ---------- 1) LAN card / Wi-Fi: extra values (no overlap with the first file, no QoS/VLAN tag) ----------
+Sec 'NIC/Wi-Fi (per driver)'
 $nic2 = @{
  '*TCPConnectionOffloadIPv4'=0; '*TCPConnectionOffloadIPv6'=0; '*IPsecOffloadV1IPv4'=0; '*IPsecOffloadV2'=0; '*IPsecOffloadV2IPv4'=0
  '*HeaderDataSplit'=0; '*VMQ'=0; '*SRIOV'=0; '*PtpHardwareTimestamp'=0; '*SoftwareTimestamp'=0; '*JumboPacket'=1514
  'AdaptiveIFS'=0; 'LogLinkStateEvent'=16; 'AutoDisableGigabit'=0; 'ShutdownWakeOnLan'=0; 'WakeOnMagicPacketFromS5'=0
  'GreenEthernet'=0; 'FatChannelIntolerant'=0
  '*UDPChecksumOffloadIPv4'=0; '*UDPChecksumOffloadIPv6'=0
+ '*TCPChecksumOffloadIPv4'=0; '*TCPChecksumOffloadIPv6'=0; '*LsoV2IPv4'=0; '*LsoV2IPv6'=0
+ '*ARPOffload'=0; '*NSOffload'=0; '*InterruptModeration'=0; '*EEE'=0; '*FlowControl'=0; '*UdpRsc'=0
 }
 foreach ($a in $adapters) {
     foreach ($p in Get-NetAdapterAdvancedProperty -Name $a.Name -AllProperties -EA SilentlyContinue) {
@@ -182,8 +277,8 @@ foreach ($a in $adapters) {
     }
 }
 
-# ---------- 2) เน็ตระดับระบบ : TCP / IPv6 / DNS / NetBT / AFD (ไม่มี QoS) ----------
-Sec 'เน็ตระดับระบบ (netsh/cmdlet)'
+# ---------- 2) System-level network: TCP / IPv6 / DNS / NetBT / AFD (no QoS) ----------
+Sec 'System network (netsh/cmdlet)'
 $net = @(
  'tcp set global dca=enabled|tcp set global dca=disabled',
  'ip set global dhcpmediasense=disabled|ip set global dhcpmediasense=enabled',
@@ -193,7 +288,9 @@ $net = @(
  'teredo set state disabled|teredo set state default',
  '6to4 set state disabled|6to4 set state default',
  'isatap set state disabled|isatap set state default',
- 'tcp set security mpp=disabled profiles=disabled|tcp set security mpp=enabled profiles=enabled'
+ 'tcp set security mpp=disabled profiles=disabled|tcp set security mpp=enabled profiles=enabled',
+ 'udp set global uro=disabled|udp set global uro=default',
+ 'udp set global uso=disabled|udp set global uso=default'
 )
 foreach ($pair in $net) {
     $do, $undoCmd = $pair -split '\|'
@@ -210,12 +307,14 @@ foreach ($k in $tcpc.Keys) {
     try { Set-NetTCPSetting @h -EA Stop; $bk['tcpcustom'] = 1; $script:ok++ } catch { $script:skip++ }
 }
 
-Sec 'เน็ต: registry ระบบ'
+Sec 'Network: system registry'
 Import-Reg @'
 [HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters]
 EnableDca=d:1
 KeepAliveTime=d:300000
 MaxHashTableSize=d:65536
+TcpTimedWaitDelay=d:30
+MaxUserPort=d:65534
 [HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters]
 DisabledComponents=d:32
 [HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\ServiceProvider]
@@ -257,24 +356,27 @@ DisableWebPnPDownload=d:1
 DisableHTTPPrinting=d:1
 '@
 
-Sec 'เน็ตต่อการ์ด (Interface/NetBT/PnP)'
+Sec 'Per-NIC net (Interface/NetBT/PnP)'
 foreach ($a in $adapters) {
     $g = $a.InterfaceGuid
-    Set-Many "$svc\Tcpip\Parameters\Interfaces\$g" @{ PerformRouterDiscovery=0; RegistrationEnabled=0; EnableAdapterDomainNameRegistration=0; DisableDynamicUpdate=1 }
+    Set-Many "$svc\Tcpip\Parameters\Interfaces\$g" @{ PerformRouterDiscovery=0; RegistrationEnabled=0; EnableAdapterDomainNameRegistration=0; DisableDynamicUpdate=1
+                                                      TcpAckFrequency=1; TCPNoDelay=1; TcpDelAckTicks=0 }
     Set-Reg "$svc\NetBT\Parameters\Interfaces\Tcpip_$g" NetbiosOptions 2
     $cls = Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -EA SilentlyContinue |
            Where-Object { (Get-ItemProperty -LiteralPath $_.PSPath -EA SilentlyContinue).NetCfgInstanceId -eq $g }
     foreach ($c in $cls) { Set-Reg (To-Ps $c) PnPCapabilities 24 }
 }
 
-Sec 'UDP / เส้นทางเน็ต (เพิ่มเติม)'
+Sec 'UDP / network routes (extra)'
 Import-Reg @'
 [HKLM:\SYSTEM\CurrentControlSet\Services\AFD\Parameters]
 DefaultReceiveWindow=d:131072
+FastSendDatagramThreshold=d:1500
+FastCopyReceiveThreshold=d:1500
 [HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters]
 EnableMDNS=d:0
 '@
-# ให้สายแลนมาก่อน Wi-Fi/VPN เสมอ (metric ต่ำ = ถูกเลือกก่อน) - ย้อนได้ด้วย -Undo
+# Always prefer the LAN cable over Wi-Fi/VPN (lower metric = chosen first) - can be undone with -Undo
 foreach ($a in $adapters) {
     try {
         $id = "ifmetric|$($a.Name)"
@@ -286,7 +388,7 @@ foreach ($a in $adapters) {
     } catch { $script:skip++ }
 }
 
-Sec 'เน็ตเพิ่มอีก (WPAD/Gateway/Binding)'
+Sec 'Extra net (WPAD/Gateway/Binding)'
 Import-Reg @'
 [HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters]
 EnableDeadGWDetect=d:0
@@ -295,13 +397,13 @@ DisableWpad=d:1
 [HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings]
 AutoDetect=d:0
 '@
-# ปิด File & Printer Sharing (ms_server) ทุกการ์ดจริง - ลดทราฟฟิก SMB/NetBIOS เบื้องหลัง (ไม่แตะ QoS/ms_pacer)
+# Disable File & Printer Sharing (ms_server) on all physical adapters - less background SMB/NetBIOS traffic (QoS/ms_pacer untouched)
 foreach ($a in $allPhys) {
     if ((Get-NetAdapterBinding -Name $a.Name -ComponentID ms_server -EA SilentlyContinue).Enabled) {
         $bk["bind|$($a.Name)|ms_server"] = 1; Disable-NetAdapterBinding -Name $a.Name -ComponentID ms_server -EA SilentlyContinue; $script:ok++
     }
 }
-# การ์ดที่ยังไม่ได้ต่อ (เช่น Wi-Fi ตอนเสียบสายแลน) : ใส่ค่าเน็ตล่วงหน้า จะได้ติดทันทีเมื่อสลับมาใช้
+# Adapters that are not connected (e.g. Wi-Fi while the LAN cable is plugged in): pre-apply the network values so they take effect as soon as you switch to them
 foreach ($a in ($allPhys | Where-Object Status -ne 'Up')) {
     $g = $a.InterfaceGuid
     Set-Many "$svc\Tcpip\Parameters\Interfaces\$g" @{ TcpAckFrequency=1; TCPNoDelay=1; TcpDelAckTicks=0; PerformRouterDiscovery=0
@@ -312,8 +414,8 @@ foreach ($a in ($allPhys | Where-Object Status -ne 'Up')) {
     foreach ($c in $cls) { Set-Reg (To-Ps $c) PnPCapabilities 24 }
 }
 
-# ---------- 3) Input : USB / HID ต่ออุปกรณ์ + สแต็กอินพุต ----------
-Sec 'USB/HID ต่ออุปกรณ์ (ปิดประหยัดไฟ)'
+# ---------- 3) Input: USB / HID per device + input stack ----------
+Sec 'USB/HID per-device (no power save)'
 $usbVals = @{ EnhancedPowerManagementEnabled=0; AllowIdleIrpInD3=0; D3ColdSupported=0; DeviceSelectiveSuspended=0
               EnableSelectiveSuspend=0; SelectiveSuspendEnabled=0; SelectiveSuspendOn=0; WaitWakeEnabled=0 }
 foreach ($root in 'USB', 'HID') {
@@ -329,6 +431,19 @@ foreach ($root in 'USB', 'HID') {
 
 Sec 'Input/UI/GameBar'
 Import-Reg @'
+[HKCU:\Software\Microsoft\Multimedia\Audio]
+UserDuckingPreference=d:3
+[HKCU:\Control Panel\Mouse]
+MouseSpeed=s:0
+MouseThreshold1=s:0
+MouseThreshold2=s:0
+[HKCU:\Control Panel\Keyboard]
+KeyboardDelay=s:0
+KeyboardSpeed=s:31
+[HKLM:\SYSTEM\CurrentControlSet\Services\mouclass\Parameters]
+MouseDataQueueSize=d:10
+[HKLM:\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters]
+KeyboardDataQueueSize=d:a
 [HKCU:\Control Panel\Desktop]
 ForegroundLockTimeout=d:0
 LowLevelHooksTimeout=d:1000
@@ -386,7 +501,7 @@ GameDVR_DSEBehavior=d:2
 value=d:0
 '@
 
-Sec 'Background apps ต่อแอป (UWP)'
+Sec 'Background apps per app (UWP)'
 $baa = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications'
 foreach ($k in Get-ChildItem -LiteralPath $baa -EA SilentlyContinue) { Set-Many (To-Ps $k) @{ Disabled=1; DisabledByUser=1 } }
 
@@ -445,6 +560,12 @@ MiracastPerfTrackGraphicsLatency=d:1
 MonitorLatencyTolerance=d:1
 MonitorRefreshLatencyTolerance=d:1
 TransitionLatency=d:1
+[HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl]
+Win32PrioritySeparation=d:26
+[HKLM:\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling]
+PowerThrottlingOff=d:1
+[HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers]
+HwSchMode=d:2
 '@
 foreach ($root in 'SCSI', 'PCI') {
     foreach ($dev in Get-ChildItem -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Enum\$root" -EA SilentlyContinue) {
@@ -455,6 +576,8 @@ foreach ($root in 'SCSI', 'PCI') {
     }
 }
 Set-Bcd tscsyncpolicy enhanced
+Set-Bcd disabledynamictick yes
+Set-Bcd useplatformclock false
 
 # ---------- 5) MMCSS / Game scheduler ----------
 Sec 'MMCSS / Game scheduler'
@@ -462,9 +585,17 @@ Import-Reg @'
 [HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile]
 AlwaysOn=d:1
 NoLazyMode=d:1
+NetworkThrottlingIndex=d:-1
+SystemResponsiveness=d:0
 [HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games]
 Affinity=d:0
 Latency Sensitive=s:True
+GPU Priority=d:8
+Priority=d:6
+Scheduling Category=s:High
+SFIO Priority=s:High
+Background Only=s:False
+Clock Rate=d:10000
 [HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Audio]
 Latency Sensitive=s:True
 [HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Pro Audio]
@@ -479,8 +610,8 @@ Latency Sensitive=s:True
 Latency Sensitive=s:True
 '@
 
-# ---------- 6) GPU (ตามยี่ห้อที่เจอในเครื่อง) + MSI/Priority ต่ออุปกรณ์ PCI ----------
-Sec 'GPU (NVIDIA/AMD ตามที่เจอ)'
+# ---------- 6) GPU (depending on the brand found in the PC) + MSI/Priority per PCI device ----------
+Sec 'GPU (NVIDIA/AMD if detected)'
 $gcls = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
 $nv = @{ PerfLevelSrc=8738; PowerMizerEnable=1; PowerMizerLevel=1; PowerMizerLevelAC=1; DisableDynamicPstate=1
          D3PCLatency=1; F1TransitionLatency=1; LOWLATENCY=1; Node3DLowLatency=1; PciLatencyTimerControl=32
@@ -497,8 +628,8 @@ foreach ($k in Get-ChildItem -LiteralPath $gcls -EA SilentlyContinue | Where-Obj
     elseif ($desc -match 'AMD|Radeon|ATI') { Set-Many $kp $amd; Set-Reg $kp EnableUlps_NA '0' String }
 }
 
-Sec 'MSI + Priority ต่ออุปกรณ์ PCI'
-foreach ($d in @(Get-PnpDevice -PresentOnly -EA SilentlyContinue | Where-Object { $_.InstanceId -like 'PCI\*' -and $_.Class -in 'Display', 'Net', 'USB', 'SCSIAdapter', 'HDC' })) {
+Sec 'MSI + Priority per PCI device'
+foreach ($d in @(Get-PnpDevice -PresentOnly -EA SilentlyContinue | Where-Object { $_.InstanceId -like 'PCI\*' -and $_.Class -in 'Display', 'Net', 'USB', 'SCSIAdapter', 'HDC', 'Media' })) {
     $b = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($d.InstanceId)\Device Parameters\Interrupt Management"
     if (Test-Path -LiteralPath "$b\MessageSignaledInterruptProperties") {
         Set-Reg "$b\MessageSignaledInterruptProperties" MSISupported 1
@@ -506,9 +637,9 @@ foreach ($d in @(Get-PnpDevice -PresentOnly -EA SilentlyContinue | Where-Object 
     }
 }
 
-# ---------- 7) Priority ต่อโปรเซส (IFEO PerfOptions) ----------
+# ---------- 7) Per-process priority (IFEO PerfOptions) ----------
 # CpuPriorityClass: 1=Idle 3=High 5=BelowNormal 6=AboveNormal | IoPriority: 0=VeryLow 1=Low 2=Normal 3=High | PagePriority 1-5
-Sec 'Priority โปรเซส (IFEO)'
+Sec 'Process priority (IFEO)'
 $tiers = @(
  @{ C=1; I=0; P=1; L = ('CompatTelRunner.exe|DeviceCensus.exe|wermgr.exe|WerFault.exe|WerFaultSecure.exe|TiWorker.exe|TrustedInstaller.exe|MoUsoCoreWorker.exe|UsoClient.exe|SIHClient.exe|MpCmdRun.exe|' +
    'GoogleUpdate.exe|GoogleCrashHandler.exe|GoogleCrashHandler64.exe|MicrosoftEdgeUpdate.exe|AdobeARM.exe|AdobeUpdateService.exe|jusched.exe|jucheck.exe|SearchIndexer.exe|SearchProtocolHost.exe|' +
@@ -523,6 +654,7 @@ $tiers = @(
    'wallpaper32.exe|wallpaper64.exe|RadeonSoftware.exe|qbittorrent.exe|uTorrent.exe|BitTorrent.exe|' +
    'AnyDesk.exe|TeamViewer.exe|TeamViewer_Service.exe|Notion.exe|Obsidian.exe|Evernote.exe|Lightshot.exe|Postman.exe|GitHubDesktop.exe|' +
    'RockstarService.exe|SocialClubHelper.exe|LauncherPatcher.exe|nvsphelper64.exe|NVIDIA Share.exe|AMDRSServ.exe|AMDRSSrcExt.exe|cncmd.exe|iCUE.exe|lghub_updater.exe|lghub_agent.exe|Lively.exe|' +
+   'RazerCentralService.exe|Razer Central.exe|RzSynapse.exe|SteelSeriesGG.exe|SSE3.exe|obs64.exe|obs32.exe|Streamlabs OBS.exe|MSIAfterburner.exe|RTSS.exe|voicemeeter8x64.exe|voicemeeterpro.exe|parsecd.exe|' +
    'MicrosoftStartFeedProvider.exe|WebExperienceHostApp.exe|Copilot.exe|HxOutlook.exe|OneDrive.Sync.Service.exe|GalaxyCommunication.exe|UnrealCEFSubProcess.exe|OriginClientService.exe|EACefSubProcess.exe|UplayService.exe|UbisoftGameLauncher.exe|RiotClientCrashHandler.exe') -split '\|' },
  @{ C=6; I=2; P=5; L = 'Discord.exe|DiscordPTB.exe|DiscordCanary.exe|TeamSpeak.exe|ts3client_win64.exe|ts3client_win32.exe|Mumble.exe' -split '\|' },
  @{ C=3; I=3; P=5; L = 'GTA5.exe|GTA5_Enhanced.exe|PlayGTAV.exe|GTAVLauncher.exe|csrss.exe' -split '\|' }
@@ -538,15 +670,46 @@ foreach ($e in $fm) {
     } else { Set-Reg "$ifeo\$($e.Name)\PerfOptions" PagePriority 5 }
 }
 
-# ---------- 8) Services ลดงานเบื้องหลัง (ข้ามตัวที่เครื่องไม่มี) ----------
-Sec 'Services เบื้องหลัง'
+# ---------- 7b) CitizenFX.ini (FiveM game config: input + renderer latency settings) ----------
+Sec 'CitizenFX.ini (FiveM)'
+$cfxIni = Get-ChildItem "$env:LOCALAPPDATA\FiveM" -Recurse -Filter 'citizenfx.ini' -EA SilentlyContinue | Select-Object -First 1
+if ($cfxIni) {
+    # IVPath / SavedBuildNumber / DefaultBuild are left alone: they're machine-specific (GTA V install path)
+    # and version-specific (FiveM's own cached build tracking) - forcing them here could point at the wrong
+    # game folder or pin a stale build after FiveM updates itself.
+    Set-Ini $cfxIni.FullName 'Game'     'UpdateChannel'                'beta'
+    Set-Ini $cfxIni.FullName 'Game'     'PoolSizesIncrease'            '{"TxdStore":26000}'
+    Set-Ini $cfxIni.FullName 'Game'     'PureLevel'                    '2'
+    Set-Ini $cfxIni.FullName 'Input'    'UseRawInput'                  '1'
+    Set-Ini $cfxIni.FullName 'Input'    'DisableMouseSmoothing'        '1'
+    Set-Ini $cfxIni.FullName 'Input'    'DisableControllerDeadzone'    '1'
+    Set-Ini $cfxIni.FullName 'Input'    'LockMouseToWindow'            '1'
+    Set-Ini $cfxIni.FullName 'Input'    'RawInputBufferSize'           '512'
+    Set-Ini $cfxIni.FullName 'Input'    'RawInputBufferFlush'          '1'
+    Set-Ini $cfxIni.FullName 'Input'    'EnableLowLatencyInput'        '1'
+    Set-Ini $cfxIni.FullName 'Input'    'DisableKeyboardDebounce'      '1'
+    Set-Ini $cfxIni.FullName 'Renderer' 'DisableVSync'                 '1'
+    Set-Ini $cfxIni.FullName 'Renderer' 'ForceRenderAheadLimit'        '0'
+    Set-Ini $cfxIni.FullName 'Renderer' 'SwapChainUseWaitableSwapChain' '1'
+    Set-Ini $cfxIni.FullName 'Renderer' 'EnableFramePacing'            '0'
+    Set-Ini $cfxIni.FullName 'Renderer' 'EnableTripleBuffering'        '0'
+    Set-Ini $cfxIni.FullName 'Renderer' 'DisableLatencyLimiter'        '1'
+    Set-Ini $cfxIni.FullName 'Renderer' 'WaitForVBlank'                '0'
+    Set-Ini $cfxIni.FullName 'Renderer' 'ReduceInputLatency'           '1'
+    Set-Ini $cfxIni.FullName 'Renderer' 'ImmediatePresent'             '1'
+    Set-Ini $cfxIni.FullName 'Renderer' 'DisableOcclusionQueries'      '1'
+    Write-Host "  citizenfx.ini: $($cfxIni.FullName)" -F DarkGray
+} else { $script:skip++; Write-Host '  citizenfx.ini not found under %LOCALAPPDATA%\FiveM (run FiveM once first)' -F Yellow }
+
+# ---------- 8) Services: reduce background work (skips ones the PC does not have) ----------
+Sec 'Background services'
 $svcOff = ('DiagTrack|dmwappushservice|DcpSvc|RetailDemo|MapsBroker|WpcMonSvc|PhoneSvc|SEMgrSvc|WalletService|lfsvc|TrkWks|WMPNetworkSvc|AJRouter|diagsvc|WdiServiceHost|WdiSystemHost|PcaSvc|WerSvc|' +
-           'SharedRealitySvc|spectrum|perceptionsimulation|MixedRealityOpenXRSvc|NcdAutoSetup|SmsRouter|RemoteRegistry|Ndu|lmhosts') -split '\|'
-$svcManual = 'edgeupdate|edgeupdatem|gupdate|gupdatem|AdobeARMservice|AdobeFlashPlayerUpdateSvc|AGMService|AGSService|MozillaMaintenance|GoogleChromeElevationService' -split '\|'
+           'SharedRealitySvc|spectrum|perceptionsimulation|MixedRealityOpenXRSvc|NcdAutoSetup|SmsRouter|RemoteRegistry|Ndu|lmhosts|SysMain') -split '\|'
+$svcManual = 'edgeupdate|edgeupdatem|gupdate|gupdatem|AdobeARMservice|AdobeFlashPlayerUpdateSvc|AGMService|AGSService|MozillaMaintenance|GoogleChromeElevationService|BITS' -split '\|'
 Set-Svc $svcOff 4
 Set-Svc $svcManual 3
 
-# ---------- 9) Policies / Privacy / ลด noise เบื้องหลัง ----------
+# ---------- 9) Policies / Privacy / less background noise ----------
 Sec 'Policies (HKLM)'
 Import-Reg @'
 [HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection]
@@ -659,7 +822,7 @@ PromotionalTabsEnabled=d:0
 MicrosoftEdgeInsiderPromotionEnabled=d:0
 '@
 
-Sec 'Privacy/โฆษณา/แนะนำแอป (HKCU)'
+Sec 'Privacy/ads/app suggestions (HKCU)'
 Import-Reg @'
 [HKCU:\Software\Microsoft\Windows\CurrentVersion\Search]
 SearchboxTaskbarMode=d:0
@@ -745,8 +908,8 @@ SubscribedContent-88000165Enabled=d:0
 SubscribedContent-88000166Enabled=d:0
 '@
 
-# ---------- 9.5) GPEDIT เพิ่มเติม (เขียนลง Policies โดยตรง Home ใช้ได้บางค่า / ไม่มี QoS) ----------
-Sec 'GPEDIT เพิ่มเติม'
+# ---------- 9.5) Extra GPEDIT settings (written directly to Policies, some work on Home / no QoS) ----------
+Sec 'GPEDIT extras'
 Import-Reg @'
 [HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization]
 DOPercentageMaxBackgroundBandwidth=d:10
@@ -868,10 +1031,27 @@ ConfigureWindowsSpotlight=d:2
 IncludeEnterpriseSpotlight=d:0
 [HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer]
 NoInstrumentation=d:1
+[HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceGuard]
+EnableVirtualizationBasedSecurity=d:0
+HypervisorEnforcedCodeIntegrity=d:0
+HVCIMATRequired=d:0
+LsaCfgFlags=d:0
+[HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR]
+AllowGameDVR=d:0
+[HKLM:\SOFTWARE\Policies\Microsoft\Windows\System]
+EnableSmartScreen=d:0
+[HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive]
+DisableFileSyncNGSC=d:1
+[HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy]
+LetAppsRunInBackground=d:2
+[HKLM:\SOFTWARE\Policies\Microsoft\SystemCertificates\AuthRoot]
+DisableRootAutoUpdate=d:1
+[HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU]
+NoAutoRebootWithLoggedOnUsers=d:1
 '@
 
-# ---------- 10) ลบ Power Plan ที่เคยสร้างไว้ + Timer Resolution 0.5ms ----------
-Sec 'Power plan (ลบแผน Seek FiveM ถ้ามี)'
+# ---------- 10) Remove previously created Power Plan + Timer Resolution 0.5ms ----------
+Sec 'Power plan (remove Seek FiveM plan if present)'
 if ($bk.ContainsKey('power')) {
     try {
         $pw = $bk['power']; $pwNew = "$($pw.New)"; $pwOld = "$($pw.Old)"
@@ -906,18 +1086,18 @@ try {
     Register-ScheduledTask -TaskName $tn -Action $tAct -Trigger $tTrg -Principal $tPrn -Settings $tSet -Force -EA Stop | Out-Null
     Start-ScheduledTask -TaskName $tn -EA Stop
     $bk['timerres'] = 1; $script:ok++
-} catch { $script:skip++; Write-Host "ตั้ง Timer Resolution ไม่สำเร็จ: $($_.Exception.Message)" -F Yellow }
-# เช็กค่าที่ระบบใช้อยู่ตอนนี้ (หน่วย 100ns : 5000 = 0.5ms)
+} catch { $script:skip++; Write-Host "Failed to set Timer Resolution: $($_.Exception.Message)" -F Yellow }
+# Check the value the system is using now (unit 100ns: 5000 = 0.5ms)
 try {
     Start-Sleep -Seconds 2
     Add-Type -Namespace Seek -Name TimerQ -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtQueryTimerResolution(out uint lo, out uint hi, out uint cur);' -EA Stop
     [uint32]$tLo = 0; [uint32]$tHi = 0; [uint32]$tCur = 0
     [void][Seek.TimerQ]::NtQueryTimerResolution([ref]$tLo, [ref]$tHi, [ref]$tCur)
-    Write-Host ("  Timer ตอนนี้ {0:N3} ms (ละเอียดสุดที่เครื่องทำได้ {1:N3} ms) - หลังรีสตาร์ทจะตั้ง 0.5ms ให้อัตโนมัติ" -f ($tCur / 10000), ($tHi / 10000)) -F DarkGray
+    Write-Host ("  Timer now {0:N3} ms (finest this PC supports {1:N3} ms) - will be set to 0.5ms automatically after restart" -f ($tCur / 10000), ($tHi / 10000)) -F DarkGray
 } catch {}
 
-# ---------- 11) SOCD : กดปุ่มตรงข้ามพร้อมกัน (เช่น A+D, W+S) ----------
-Sec 'SOCD (ปุ่มตรงข้ามกดพร้อมกัน)'
+# ---------- 11) SOCD: opposite keys pressed together (e.g. A+D, W+S) ----------
+Sec 'SOCD (opposite keys pressed together)'
 $socdCs = @'
 using System;
 using System.Diagnostics;
@@ -1271,14 +1451,14 @@ try {
     Register-ScheduledTask -TaskName $socdTn -Action $sAct -Trigger $sTrg -Principal $sPrn -Settings $sSet -Force -EA Stop | Out-Null
     Start-ScheduledTask -TaskName $socdTn -EA Stop
     $bk['socd'] = 1; $script:ok++
-    Write-Host ("  SOCD พร้อมใช้ : {0} | โหมด {1} | ปุ่มเปิด/ปิด {2}" -f (@($SocdPairs) -join '  '), $SocdMode, $(if ($SocdToggle) { $SocdToggle } else { '-' })) -F DarkGray
-} catch { $script:skip++; Write-Host "ตั้ง SOCD ไม่สำเร็จ: $($_.Exception.Message)" -F Yellow }
+    Write-Host ("  SOCD ready: {0} | mode {1} | on/off key {2}" -f (@($SocdPairs) -join '  '), $SocdMode, $(if ($SocdToggle) { $SocdToggle } else { '-' })) -F DarkGray
+} catch { $script:skip++; Write-Host "Failed to set up SOCD: $($_.Exception.Message)" -F Yellow }
 
 Sec $null
 Save-Bk
 ipconfig /flushdns | Out-Null
-$adapters | Restart-NetAdapter
-$extra = ''; if ($KeepExisting) { $extra = " / เก็บค่าเดิมในเครื่องไว้ $($script:kept)" }
-Write-Host "`nเสร็จแล้ว: ตั้งค่าสำเร็จ $($script:ok) ค่า / ข้าม $($script:skip) (เครื่องไม่มี/ไดรเวอร์ไม่รองรับ)$extra" -F Green
-Write-Host "รีสตาร์ทเครื่อง 1 ครั้ง  -  ปรับคอม By Seek" -F Cyan
+if ($adapters) { $adapters | Restart-NetAdapter -EA SilentlyContinue }
+$extra = ''; if ($doKeep) { $extra = " / kept existing: $($script:kept)" }
+Write-Host "`nDone: applied $($script:ok) settings / skipped $($script:skip) (not present on this PC / not supported by the driver)$extra" -F Green
+Write-Host "Restart the PC once  -  PC Tuning By Seek" -F Cyan
 Ask-Restart
