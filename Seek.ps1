@@ -1,4 +1,6 @@
-# ===== PC Tuning By Seek | FiveM Low Latency ULTRA (no QoS) =====
+# ===== PC Tuning By Seek | FiveM Low Latency ULTRA++ (no QoS) | edited: more net speed + latency + display =====
+# NOTE: this is an EDITED LOCAL COPY. Run it as a file:  powershell -NoP -EP Bypass -File .\Seek.ps1   (undo: add -Undo / keep: add -KeepExisting)
+#       The irm lines below download the ORIGINAL script from GitHub, which does not contain these extra values.
 # Quick run (paste into cmd / Win+R / any PowerShell - no need to open Admin yourself, the script asks for it):
 #   powershell -NoP -EP Bypass -C "[Net.ServicePointManager]::SecurityProtocol=3072; irm https://raw.githubusercontent.com/omoann1219-lab/Seek/main/Seek.ps1 | iex"
 # License key   : no longer required (-Key is still accepted but ignored, so old commands keep working)
@@ -8,6 +10,8 @@
 # After a FiveM update (GTAProcess name changes) -> run it again
 # Timer Resolution 0.5ms: installed as Scheduled Task SeekTimerResolution (runs hidden at boot) / no Power Plan
 # SOCD: installed as Scheduled Task SeekSocd (runs hidden at logon) - set key pairs/mode in the $Socd* lines below
+# RAM cleaner: installed as Scheduled Task SeekRamClean (runs hidden at logon) - set interval / protected game in the $Ram* lines below
+# X3D split: installed as Scheduled Task SeekX3d (dual-chiplet Ryzen X3D only: game -> V-Cache cores, Discord/browser -> other cores) - set the app lists in the $X3d* lines below
 param([switch]$Undo, [switch]$KeepExisting, [switch]$Elevated, [string]$Key = '')
 
 # ---- Machine checks + auto-elevate to Admin (supports irm|iex / running as a file / pwsh 7 / 32-bit PowerShell) ----
@@ -53,6 +57,26 @@ $SocdMode   = 'Last'    # Last = the key pressed last wins (like Snap Tap)  |  N
 $SocdApps   = '*'       # '*' = all programs  |  or specific games only, e.g. 'GTA5','FiveM*'
 $SocdToggle = 'Scroll'  # key to toggle SOCD on/off while playing (ScrollLock)  '' = none
 
+# ---- RAM cleaner (background, low priority, no stutter) edit here ----
+$RamEvery     = 60                   # seconds between each clean (60 = every 1 minute)
+$RamProtect   = 'GTA5*', 'FiveM*'    # the game's own memory is never emptied (that is what makes games hitch) - set @() to clean it too
+$RamFreeBelow = 1536                 # MB: only drop LOW-priority standby RAM when free RAM is below this ...
+$RamStandby   = 1024                 # MB: ... and the standby list is bigger than this
+
+# ---- X3D CCD split (only on dual-chiplet Ryzen X3D: 7900X3D / 7950X3D / 9900X3D / 9950X3D - ignored on every other CPU) edit here ----
+$X3dEnable = $true
+$X3dEvery  = 3                                   # seconds between checks
+$X3dGame   = 'GTA5*', 'FiveM*'                   # these run ONLY on the 3D V-Cache cores (process names, no .exe, * allowed)
+$X3dOther  = 'Discord*', 'Teams', 'ms-teams', 'Slack', 'Zoom', 'Telegram', 'Spotify', 'chrome', 'msedge', 'firefox', 'brave', 'opera', 'vivaldi',
+             'obs64', 'obs32', 'Streamlabs*', 'steamwebhelper', 'EpicWebHelper', 'RiotClient*', 'Battle.net', 'OneDrive', 'qbittorrent', 'uTorrent',
+             'TeamSpeak', 'ts3client_win64', 'Mumble', 'voicemeeter*'    # these are moved to the OTHER cores while the game is running
+
+# ---- ULTRA+ harsh switches (OFF by default: they trade security / heat for little or no gain on modern CPUs) ----
+$CpuMitigationsOff = $false   # $true = turn off Spectre/Meltdown CPU mitigations (small gain on old Intel, ~none on new CPUs, weaker security)
+$CpuIdleOff        = $false   # $true = CPU never enters idle C-states (lowest wake-up latency, but hotter + more power; not for laptops)
+$HypervisorOff    = $true    # $true = bcdedit hypervisorlaunchtype off (slightly lower timer/interrupt latency, but WSL2 / Docker / Hyper-V / Windows Sandbox stop working)
+$FastDns          = '1.1.1.1', '1.0.0.1'   # e.g. '1.1.1.1','1.0.0.1' (Cloudflare) or '8.8.8.8','8.8.4.4' (Google): sets DNS on the active adapters, -Undo puts the old DNS back. @() = leave DNS alone
+
 $dir = "$env:ProgramData\SeekTweak"; $bkFile = "$dir\backup.json"
 New-Item $dir -ItemType Directory -Force | Out-Null
 $bk = @{}
@@ -91,6 +115,7 @@ function Ask-Restart {
 }
 
 function Set-Reg($Path, $Name, $Value, $Type = 'DWord') {
+    $Path = $Path -replace '^HKEY_LOCAL_MACHINE', 'HKLM:' -replace '^HKEY_CURRENT_USER', 'HKCU:'    # accept regedit-style hive names
     $id = "reg|$Path|$Name"; $added = $false
     try {
         $had = $false; $old = $null; $kind = $null
@@ -155,17 +180,32 @@ function Set-Bcd($Name, $Value) {
         if ($LASTEXITCODE -eq 0) { $script:ok++ } else { $script:skip++ }
     } catch { $script:skip++ }
 }
-# Read blocks in the form  [path]  followed by  Name=type:value   (d=DWord  s=String  b=Binary hex)
+# Reads regedit (.reg) style blocks:  [HKEY_LOCAL_MACHINE\...]  then  "Name"=dword:0000000a  /  "Name"="text"  /  "Name"=hex:0a,00
+# (the old short form  Name=d:10  /  Name=s:text  is still accepted). HKEY_ hive names are converted to HKLM: / HKCU: inside Set-Reg.
 function Import-Reg([string]$Text) {
     $path = $null
     foreach ($line in ($Text -split "\r?\n")) {
         $l = $line.Trim()
-        if (-not $l -or $l.StartsWith('#')) { continue }
+        if (-not $l -or $l.StartsWith('#') -or $l.StartsWith(';') -or $l -like 'Windows Registry Editor*') { continue }
         if ($l.StartsWith('[')) { $path = $l.Substring(1, $l.Length - 2); continue }
-        $i = $l.IndexOf('=')
-        if ($i -lt 1 -or -not $path) { continue }
+        if (-not $path) { continue }
+        if ($l -match '^"((?:[^"\\]|\\.)*)"=(.*)$') {      # regedit form:  "Name"=dword:xxxxxxxx | "text" | hex:aa,bb
+            $name = $Matches[1] -replace '\\(["\\])', '$1'; $data = $Matches[2].Trim()
+            if ($data -match '^dword:([0-9a-fA-F]{1,8})$') { Set-Reg $path $name ([Convert]::ToInt32($Matches[1], 16)) 'DWord' }
+            elseif ($data -match '^"((?:[^"\\]|\\.)*)"$') { Set-Reg $path $name ($Matches[1] -replace '\\(["\\])', '$1') 'String' }
+            elseif ($data -match '^hex:([0-9a-fA-F]{2}(,[0-9a-fA-F]{2})*)$') { Set-Reg $path $name ([byte[]]($Matches[1] -split ',' | ForEach-Object { [Convert]::ToByte($_, 16) })) 'Binary' }
+            else { $script:skip++ }
+            continue
+        }
+        $i = $l.IndexOf('=')                                # old short form:  Name=d:10  /  Name=s:text  /  Name=b:aa,bb
+        if ($i -lt 1) { continue }
         $name = $l.Substring(0, $i); $t = [string]$l[$i + 1]; $raw = $l.Substring($i + 3)
-        if ($t -eq 'd') { Set-Reg $path $name ([int]$raw) 'DWord' }
+        if ($t -eq 'd') {
+            $n = 0
+            if ([int]::TryParse($raw, [ref]$n)) { Set-Reg $path $name $n 'DWord' }
+            elseif ($raw -match '^(0x)?[0-9a-fA-F]+$') { try { Set-Reg $path $name ([Convert]::ToInt32(($raw -replace '^0x', ''), 16)) 'DWord' } catch { $script:skip++ } }
+            else { $script:skip++ }
+        }
         elseif ($t -eq 's') { Set-Reg $path $name $raw 'String' }
         elseif ($t -eq 'b') { Set-Reg $path $name ([byte[]]($raw -split ',' | ForEach-Object { [Convert]::ToByte($_, 16) })) 'Binary' }
     }
@@ -175,6 +215,9 @@ $svc = 'HKLM:\SYSTEM\CurrentControlSet\Services'
 $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
 $adapters = @(Get-NetAdapter -Physical -EA SilentlyContinue | Where-Object Status -eq 'Up')
 $allPhys = @(Get-NetAdapter -Physical -EA SilentlyContinue)
+$cpuName = ''; $cpuCores = 0
+try { $cpu0 = Get-CimInstance Win32_Processor -EA Stop | Select-Object -First 1; $cpuName = "$($cpu0.Name)"; $cpuCores = [int]$cpu0.NumberOfCores } catch {}
+$x3dDual = ($X3dEnable -and $cpuName -match 'X3D' -and $cpuCores -gt 8)    # 12/16-core X3D = two chiplets, only one has the V-Cache
 
 # ---------- UNDO ----------
 if ($doUndo) {
@@ -223,12 +266,18 @@ if ($doUndo) {
                         Set-Content -LiteralPath $p[1] -Value $lines -Encoding UTF8 -EA Stop
                     }
                 }
+                'rss'   { Set-NetAdapterRss -Name $p[1] -BaseProcessorNumber ([int]$o.Base) -MaxProcessors ([int]$o.Max) -EA Stop }
+                'pcfg'  { powercfg /setacvalueindex $p[1] $p[2] $p[3] $o.AC | Out-Null; powercfg /setdcvalueindex $p[1] $p[2] $p[3] $o.DC | Out-Null }
+                'task'  { Enable-ScheduledTask -TaskPath $p[1] -TaskName $p[2] -EA Stop | Out-Null }
                 'nic'   { Get-NetAdapterAdvancedProperty -Name $p[1] -AllProperties | Where-Object RegistryKeyword -eq $p[2] | Set-NetAdapterAdvancedProperty -RegistryValue @($o) -NoRestart }
                 'bind'  { Enable-NetAdapterBinding -Name $p[1] -ComponentID $p[2] }
                 'off'   { $h = @{ $p[1] = "$o" }; Set-NetOffloadGlobalSetting @h }
                 'power' { powercfg /setactive $o.Old; powercfg /delete $o.New }
                 'socd' { Stop-ScheduledTask -TaskName 'SeekSocd' -EA SilentlyContinue; Unregister-ScheduledTask -TaskName 'SeekSocd' -Confirm:$false -EA SilentlyContinue; Remove-Item -LiteralPath "$dir\SeekSocd.ps1", "$dir\SeekSocd.cs", "$dir\socd.log" -Force -EA SilentlyContinue }
                 'timerres' { Stop-ScheduledTask -TaskName 'SeekTimerResolution' -EA SilentlyContinue; Unregister-ScheduledTask -TaskName 'SeekTimerResolution' -Confirm:$false -EA SilentlyContinue; Remove-Item -LiteralPath "$dir\TimerRes.ps1" -Force -EA SilentlyContinue }
+                'ramclean' { Stop-ScheduledTask -TaskName 'SeekRamClean' -EA SilentlyContinue; Unregister-ScheduledTask -TaskName 'SeekRamClean' -Confirm:$false -EA SilentlyContinue; Remove-Item -LiteralPath "$dir\SeekRamClean.ps1", "$dir\SeekRamClean.cs", "$dir\ramclean.log" -Force -EA SilentlyContinue }
+                'dns'   { if ("$($o.Static)") { Set-DnsClientServerAddress -InterfaceAlias $p[1] -ServerAddresses @("$($o.Static)" -split '[ ,]+' | Where-Object { $_ }) -EA Stop } else { Set-DnsClientServerAddress -InterfaceAlias $p[1] -ResetServerAddresses -EA Stop } }
+                'x3d' { Stop-ScheduledTask -TaskName 'SeekX3d' -EA SilentlyContinue; Unregister-ScheduledTask -TaskName 'SeekX3d' -Confirm:$false -EA SilentlyContinue; Remove-Item -LiteralPath "$dir\SeekX3d.ps1", "$dir\SeekX3d.cs", "$dir\x3d.log" -Force -EA SilentlyContinue }
                 'bcd'   { bcdedit /deletevalue disabledynamictick | Out-Null }
                 'bcd2'  { if ($o) { bcdedit /set $p[1] $o | Out-Null } else { bcdedit /deletevalue $p[1] | Out-Null } }
                 'cmd'   { $x = "$o" -split ' '; & netsh int @x | Out-Null }
@@ -240,6 +289,7 @@ if ($doUndo) {
             }
         } catch { Write-Host "Could not undo: $id" -F Yellow }
     }
+    try { powercfg /setactive SCHEME_CURRENT 2>&1 | Out-Null } catch {}
     netsh int tcp reset | Out-Null
     netsh int udp reset | Out-Null
     netsh int ip set global icmpredirects=enabled sourceroutingbehavior=dontforward | Out-Null
@@ -250,8 +300,8 @@ if ($doUndo) {
     return
 }
 
-Write-Host "`n   PC Tuning By Seek  |  FiveM Low Latency ULTRA`n" -F Cyan
-try { Enable-ComputerRestore -Drive "$env:SystemDrive\" -EA Stop; Checkpoint-Computer -Description 'SeekTweak ULTRA' -RestorePointType MODIFY_SETTINGS -EA Stop } catch {}
+Write-Host "`n   PC Tuning By Seek  |  FiveM Low Latency ULTRA+`n" -F Cyan
+try { Enable-ComputerRestore -Drive "$env:SystemDrive\" -EA Stop; Checkpoint-Computer -Description 'SeekTweak ULTRA' -RestorePointType MODIFY_SETTINGS -WarningAction SilentlyContinue -EA Stop } catch {}
 
 # ---------- 1) LAN card / Wi-Fi: extra values (no overlap with the first file, no QoS/VLAN tag) ----------
 Sec 'NIC/Wi-Fi (per driver)'
@@ -309,51 +359,51 @@ foreach ($k in $tcpc.Keys) {
 
 Sec 'Network: system registry'
 Import-Reg @'
-[HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters]
-EnableDca=d:1
-KeepAliveTime=d:300000
-MaxHashTableSize=d:65536
-TcpTimedWaitDelay=d:30
-MaxUserPort=d:65534
-[HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters]
-DisabledComponents=d:32
-[HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\ServiceProvider]
-LocalPriority=d:4
-HostsPriority=d:5
-DnsPriority=d:6
-NetbtPriority=d:7
-[HKLM:\SYSTEM\CurrentControlSet\Services\AFD\Parameters]
-IgnorePushBitOnReceives=d:1
-NonBlockingSendSpecialBuffering=d:1
-[HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters]
-MaxNegativeCacheTtl=d:0
-NegativeCacheTime=d:0
-NegativeSOACacheTime=d:0
-NetFailureCacheTime=d:0
-CacheHashTableBucketSize=d:1
-CacheHashTableSize=d:384
-MaxCacheEntryTtlLimit=d:64000
-MaxSOACacheEntryTtlLimit=d:301
-DisableDynamicUpdate=d:1
-DisableReverseAddressRegistrations=d:1
-UseDomainNameDevolution=d:0
-[HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters]
-EnableLMHOSTS=d:0
-NoNameReleaseOnDemand=d:1
-[HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters]
-DisableBandwidthThrottling=d:1
-[HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters]
-IRPStackSize=d:32
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings]
-MaxConnectionsPerServer=d:16
-MaxConnectionsPer1_0Server=d:16
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient]
-DisableSmartProtocolReordering=d:1
-EnableNetbios=d:0
-UseDomainNameDevolution=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers]
-DisableWebPnPDownload=d:1
-DisableHTTPPrinting=d:1
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters]
+"EnableDca"=dword:00000001
+"KeepAliveTime"=dword:000493e0
+"MaxHashTableSize"=dword:00010000
+"TcpTimedWaitDelay"=dword:0000001e
+"MaxUserPort"=dword:0000fffe
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters]
+"DisabledComponents"=dword:00000020
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\ServiceProvider]
+"LocalPriority"=dword:00000004
+"HostsPriority"=dword:00000005
+"DnsPriority"=dword:00000006
+"NetbtPriority"=dword:00000007
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\AFD\Parameters]
+"IgnorePushBitOnReceives"=dword:00000001
+"NonBlockingSendSpecialBuffering"=dword:00000001
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters]
+"MaxNegativeCacheTtl"=dword:00000000
+"NegativeCacheTime"=dword:00000000
+"NegativeSOACacheTime"=dword:00000000
+"NetFailureCacheTime"=dword:00000000
+"CacheHashTableBucketSize"=dword:00000001
+"CacheHashTableSize"=dword:00000180
+"MaxCacheEntryTtlLimit"=dword:0000fa00
+"MaxSOACacheEntryTtlLimit"=dword:0000012d
+"DisableDynamicUpdate"=dword:00000001
+"DisableReverseAddressRegistrations"=dword:00000001
+"UseDomainNameDevolution"=dword:00000000
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\NetBT\Parameters]
+"EnableLMHOSTS"=dword:00000000
+"NoNameReleaseOnDemand"=dword:00000001
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters]
+"DisableBandwidthThrottling"=dword:00000001
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters]
+"IRPStackSize"=dword:00000020
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings]
+"MaxConnectionsPerServer"=dword:00000010
+"MaxConnectionsPer1_0Server"=dword:00000010
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient]
+"DisableSmartProtocolReordering"=dword:00000001
+"EnableNetbios"=dword:00000000
+"UseDomainNameDevolution"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows NT\Printers]
+"DisableWebPnPDownload"=dword:00000001
+"DisableHTTPPrinting"=dword:00000001
 '@
 
 Sec 'Per-NIC net (Interface/NetBT/PnP)'
@@ -369,12 +419,12 @@ foreach ($a in $adapters) {
 
 Sec 'UDP / network routes (extra)'
 Import-Reg @'
-[HKLM:\SYSTEM\CurrentControlSet\Services\AFD\Parameters]
-DefaultReceiveWindow=d:131072
-FastSendDatagramThreshold=d:1500
-FastCopyReceiveThreshold=d:1500
-[HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters]
-EnableMDNS=d:0
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\AFD\Parameters]
+"DefaultReceiveWindow"=dword:00020000
+"FastSendDatagramThreshold"=dword:000005dc
+"FastCopyReceiveThreshold"=dword:000005dc
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters]
+"EnableMDNS"=dword:00000000
 '@
 # Always prefer the LAN cable over Wi-Fi/VPN (lower metric = chosen first) - can be undone with -Undo
 foreach ($a in $adapters) {
@@ -390,12 +440,12 @@ foreach ($a in $adapters) {
 
 Sec 'Extra net (WPAD/Gateway/Binding)'
 Import-Reg @'
-[HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters]
-EnableDeadGWDetect=d:0
-[HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp]
-DisableWpad=d:1
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings]
-AutoDetect=d:0
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters]
+"EnableDeadGWDetect"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp]
+"DisableWpad"=dword:00000001
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings]
+"AutoDetect"=dword:00000000
 '@
 # Disable File & Printer Sharing (ms_server) on all physical adapters - less background SMB/NetBIOS traffic (QoS/ms_pacer untouched)
 foreach ($a in $allPhys) {
@@ -431,74 +481,74 @@ foreach ($root in 'USB', 'HID') {
 
 Sec 'Input/UI/GameBar'
 Import-Reg @'
-[HKCU:\Software\Microsoft\Multimedia\Audio]
-UserDuckingPreference=d:3
-[HKCU:\Control Panel\Mouse]
-MouseSpeed=s:0
-MouseThreshold1=s:0
-MouseThreshold2=s:0
-[HKCU:\Control Panel\Keyboard]
-KeyboardDelay=s:0
-KeyboardSpeed=s:31
-[HKLM:\SYSTEM\CurrentControlSet\Services\mouclass\Parameters]
-MouseDataQueueSize=d:10
-[HKLM:\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters]
-KeyboardDataQueueSize=d:a
-[HKCU:\Control Panel\Desktop]
-ForegroundLockTimeout=d:0
-LowLevelHooksTimeout=d:1000
-AutoEndTasks=s:1
-HungAppTimeout=s:1000
-WaitToKillAppTimeout=s:2000
-[HKCU:\Control Panel\Desktop\WindowMetrics]
-MinAnimate=s:0
-[HKLM:\SYSTEM\CurrentControlSet\Services\USB]
-DisableSelectiveSuspend=d:1
-[HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl]
-IRQ8Priority=d:1
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced]
-ListviewAlphaSelect=d:0
-ListviewShadow=d:0
-DisablePreviewDesktop=d:1
-ExtendedUIHoverTime=d:1
-Start_TrackProgs=d:0
-Start_TrackDocs=d:0
-ShowSyncProviderNotifications=d:0
-TaskbarMn=d:0
-TaskbarDa=d:0
-ShowTaskViewButton=d:0
-Start_IrisRecommendations=d:0
-Start_AccountNotifications=d:0
-ShowCortanaButton=d:0
-ShowCopilotButton=d:0
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects]
-VisualFXSetting=d:2
-[HKCU:\Software\Microsoft\Windows\DWM]
-EnableAeroPeek=d:0
-AlwaysHibernateThumbnails=d:0
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize]
-StartupDelayInMSec=d:0
-WaitForIdleState=d:0
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\PushNotifications]
-ToastEnabled=d:0
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings]
-NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK=d:0
-NOC_GLOBAL_SETTING_ALLOW_CRITICAL_TOASTS_ABOVE_LOCK=d:0
-NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND=d:0
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR]
-HistoricalCaptureEnabled=d:0
-AudioCaptureEnabled=d:0
-CursorCaptureEnabled=d:0
-MicrophoneCaptureEnabled=d:0
-[HKCU:\Software\Microsoft\GameBar]
-ShowStartupPanel=d:0
-GamePanelStartupTipIndex=d:3
-AllowAutoGameMode=d:1
-[HKCU:\System\GameConfigStore]
-GameDVR_EFSEFeatureFlags=d:0
-GameDVR_DSEBehavior=d:2
-[HKLM:\SOFTWARE\Microsoft\PolicyManager\default\ApplicationManagement\AllowGameDVR]
-value=d:0
+[HKEY_CURRENT_USER\Software\Microsoft\Multimedia\Audio]
+"UserDuckingPreference"=dword:00000003
+[HKEY_CURRENT_USER\Control Panel\Mouse]
+"MouseSpeed"="0"
+"MouseThreshold1"="0"
+"MouseThreshold2"="0"
+[HKEY_CURRENT_USER\Control Panel\Keyboard]
+"KeyboardDelay"="0"
+"KeyboardSpeed"="31"
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouclass\Parameters]
+"MouseDataQueueSize"=dword:00000010
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters]
+"KeyboardDataQueueSize"=dword:0000000a
+[HKEY_CURRENT_USER\Control Panel\Desktop]
+"ForegroundLockTimeout"=dword:00000000
+"LowLevelHooksTimeout"=dword:000003e8
+"AutoEndTasks"="1"
+"HungAppTimeout"="1000"
+"WaitToKillAppTimeout"="2000"
+[HKEY_CURRENT_USER\Control Panel\Desktop\WindowMetrics]
+"MinAnimate"="0"
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\USB]
+"DisableSelectiveSuspend"=dword:00000001
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\PriorityControl]
+"IRQ8Priority"=dword:00000001
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced]
+"ListviewAlphaSelect"=dword:00000000
+"ListviewShadow"=dword:00000000
+"DisablePreviewDesktop"=dword:00000001
+"ExtendedUIHoverTime"=dword:00000001
+"Start_TrackProgs"=dword:00000000
+"Start_TrackDocs"=dword:00000000
+"ShowSyncProviderNotifications"=dword:00000000
+"TaskbarMn"=dword:00000000
+"TaskbarDa"=dword:00000000
+"ShowTaskViewButton"=dword:00000000
+"Start_IrisRecommendations"=dword:00000000
+"Start_AccountNotifications"=dword:00000000
+"ShowCortanaButton"=dword:00000000
+"ShowCopilotButton"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects]
+"VisualFXSetting"=dword:00000002
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\DWM]
+"EnableAeroPeek"=dword:00000000
+"AlwaysHibernateThumbnails"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize]
+"StartupDelayInMSec"=dword:00000000
+"WaitForIdleState"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\PushNotifications]
+"ToastEnabled"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings]
+"NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK"=dword:00000000
+"NOC_GLOBAL_SETTING_ALLOW_CRITICAL_TOASTS_ABOVE_LOCK"=dword:00000000
+"NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\GameDVR]
+"HistoricalCaptureEnabled"=dword:00000000
+"AudioCaptureEnabled"=dword:00000000
+"CursorCaptureEnabled"=dword:00000000
+"MicrophoneCaptureEnabled"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\GameBar]
+"ShowStartupPanel"=dword:00000000
+"GamePanelStartupTipIndex"=dword:00000003
+"AllowAutoGameMode"=dword:00000001
+[HKEY_CURRENT_USER\System\GameConfigStore]
+"GameDVR_EFSEFeatureFlags"=dword:00000000
+"GameDVR_DSEBehavior"=dword:00000002
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\PolicyManager\default\ApplicationManagement\AllowGameDVR]
+"value"=dword:00000000
 '@
 
 Sec 'Background apps per app (UWP)'
@@ -508,64 +558,64 @@ foreach ($k in Get-ChildItem -LiteralPath $baa -EA SilentlyContinue) { Set-Many 
 # ---------- 4) Kernel / Memory / Power latency / Disk ----------
 Sec 'Kernel/Memory/Power/Disk'
 Import-Reg @'
-[HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\kernel]
-DistributeTimers=d:1
-GlobalTimerResolutionRequests=d:1
-[HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management]
-DisablePagingExecutive=d:1
-DisablePageCombining=d:1
-[HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters]
-EnablePrefetcher=d:0
-EnableSuperfetch=d:0
-[HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem]
-NtfsDisable8dot3NameCreation=d:1
-NtfsMemoryUsage=d:2
-NtfsMftZoneReservation=d:2
-NtfsDisableLastAccessUpdate=d:-2147483647
-[HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power]
-HiberbootEnabled=d:0
-[HKLM:\SYSTEM\CurrentControlSet\Control\Power]
-EnergyEstimationEnabled=d:0
-EventProcessorEnabled=d:0
-CoalescingTimerInterval=d:0
-ExitLatency=d:1
-ExitLatencyCheckEnabled=d:1
-Latency=d:1
-LatencyToleranceDefault=d:1
-LatencyToleranceFSVP=d:1
-LatencyTolerancePerfOverride=d:1
-LatencyToleranceScreenOffIR=d:1
-LatencyToleranceVSyncEnabled=d:1
-RtlCapabilityCheckLatency=d:1
-DefaultD3TransitionLatencyActivelyUsed=d:1
-DefaultD3TransitionLatencyIdleLongTime=d:1
-DefaultD3TransitionLatencyIdleMonitorOff=d:1
-DefaultD3TransitionLatencyIdleNoContext=d:1
-DefaultD3TransitionLatencyIdleShortTime=d:1
-DefaultD3TransitionLatencyIdleVeryLongTime=d:1
-DefaultLatencyToleranceIdle0=d:1
-DefaultLatencyToleranceIdle0MonitorOff=d:1
-DefaultLatencyToleranceIdle1=d:1
-DefaultLatencyToleranceIdle1MonitorOff=d:1
-DefaultLatencyToleranceMemory=d:1
-DefaultLatencyToleranceNoContext=d:1
-DefaultLatencyToleranceNoContextMonitorOff=d:1
-DefaultLatencyToleranceOther=d:1
-DefaultLatencyToleranceTimerPeriod=d:1
-DefaultMemoryRefreshLatencyToleranceActivelyUsed=d:1
-DefaultMemoryRefreshLatencyToleranceMonitorOff=d:1
-DefaultMemoryRefreshLatencyToleranceNoContext=d:1
-MaxIAverageGraphicsLatencyInOneBucket=d:1
-MiracastPerfTrackGraphicsLatency=d:1
-MonitorLatencyTolerance=d:1
-MonitorRefreshLatencyTolerance=d:1
-TransitionLatency=d:1
-[HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl]
-Win32PrioritySeparation=d:26
-[HKLM:\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling]
-PowerThrottlingOff=d:1
-[HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers]
-HwSchMode=d:2
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\kernel]
+"DistributeTimers"=dword:00000001
+"GlobalTimerResolutionRequests"=dword:00000001
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management]
+"DisablePagingExecutive"=dword:00000001
+"DisablePageCombining"=dword:00000001
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters]
+"EnablePrefetcher"=dword:00000000
+"EnableSuperfetch"=dword:00000000
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\FileSystem]
+"NtfsDisable8dot3NameCreation"=dword:00000001
+"NtfsMemoryUsage"=dword:00000002
+"NtfsMftZoneReservation"=dword:00000002
+"NtfsDisableLastAccessUpdate"=dword:80000001
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Power]
+"HiberbootEnabled"=dword:00000000
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Power]
+"EnergyEstimationEnabled"=dword:00000000
+"EventProcessorEnabled"=dword:00000000
+"CoalescingTimerInterval"=dword:00000000
+"ExitLatency"=dword:00000001
+"ExitLatencyCheckEnabled"=dword:00000001
+"Latency"=dword:00000001
+"LatencyToleranceDefault"=dword:00000001
+"LatencyToleranceFSVP"=dword:00000001
+"LatencyTolerancePerfOverride"=dword:00000001
+"LatencyToleranceScreenOffIR"=dword:00000001
+"LatencyToleranceVSyncEnabled"=dword:00000001
+"RtlCapabilityCheckLatency"=dword:00000001
+"DefaultD3TransitionLatencyActivelyUsed"=dword:00000001
+"DefaultD3TransitionLatencyIdleLongTime"=dword:00000001
+"DefaultD3TransitionLatencyIdleMonitorOff"=dword:00000001
+"DefaultD3TransitionLatencyIdleNoContext"=dword:00000001
+"DefaultD3TransitionLatencyIdleShortTime"=dword:00000001
+"DefaultD3TransitionLatencyIdleVeryLongTime"=dword:00000001
+"DefaultLatencyToleranceIdle0"=dword:00000001
+"DefaultLatencyToleranceIdle0MonitorOff"=dword:00000001
+"DefaultLatencyToleranceIdle1"=dword:00000001
+"DefaultLatencyToleranceIdle1MonitorOff"=dword:00000001
+"DefaultLatencyToleranceMemory"=dword:00000001
+"DefaultLatencyToleranceNoContext"=dword:00000001
+"DefaultLatencyToleranceNoContextMonitorOff"=dword:00000001
+"DefaultLatencyToleranceOther"=dword:00000001
+"DefaultLatencyToleranceTimerPeriod"=dword:00000001
+"DefaultMemoryRefreshLatencyToleranceActivelyUsed"=dword:00000001
+"DefaultMemoryRefreshLatencyToleranceMonitorOff"=dword:00000001
+"DefaultMemoryRefreshLatencyToleranceNoContext"=dword:00000001
+"MaxIAverageGraphicsLatencyInOneBucket"=dword:00000001
+"MiracastPerfTrackGraphicsLatency"=dword:00000001
+"MonitorLatencyTolerance"=dword:00000001
+"MonitorRefreshLatencyTolerance"=dword:00000001
+"TransitionLatency"=dword:00000001
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\PriorityControl]
+"Win32PrioritySeparation"=dword:00000026
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling]
+"PowerThrottlingOff"=dword:00000001
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\GraphicsDrivers]
+"HwSchMode"=dword:00000002
 '@
 foreach ($root in 'SCSI', 'PCI') {
     foreach ($dev in Get-ChildItem -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Enum\$root" -EA SilentlyContinue) {
@@ -582,32 +632,32 @@ Set-Bcd useplatformclock false
 # ---------- 5) MMCSS / Game scheduler ----------
 Sec 'MMCSS / Game scheduler'
 Import-Reg @'
-[HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile]
-AlwaysOn=d:1
-NoLazyMode=d:1
-NetworkThrottlingIndex=d:-1
-SystemResponsiveness=d:0
-[HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games]
-Affinity=d:0
-Latency Sensitive=s:True
-GPU Priority=d:8
-Priority=d:6
-Scheduling Category=s:High
-SFIO Priority=s:High
-Background Only=s:False
-Clock Rate=d:10000
-[HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Audio]
-Latency Sensitive=s:True
-[HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Pro Audio]
-Latency Sensitive=s:True
-[HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Playback]
-Latency Sensitive=s:True
-[HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Capture]
-Latency Sensitive=s:True
-[HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Window Manager]
-Latency Sensitive=s:True
-[HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\DisplayPostProcessing]
-Latency Sensitive=s:True
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile]
+"AlwaysOn"=dword:00000001
+"NoLazyMode"=dword:00000001
+"NetworkThrottlingIndex"=dword:ffffffff
+"SystemResponsiveness"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games]
+"Affinity"=dword:00000000
+"Latency Sensitive"="True"
+"GPU Priority"=dword:00000008
+"Priority"=dword:00000006
+"Scheduling Category"="High"
+"SFIO Priority"="High"
+"Background Only"="False"
+"Clock Rate"=dword:00002710
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Audio]
+"Latency Sensitive"="True"
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Pro Audio]
+"Latency Sensitive"="True"
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Playback]
+"Latency Sensitive"="True"
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Capture]
+"Latency Sensitive"="True"
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Window Manager]
+"Latency Sensitive"="True"
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\DisplayPostProcessing]
+"Latency Sensitive"="True"
 '@
 
 # ---------- 6) GPU (depending on the brand found in the PC) + MSI/Priority per PCI device ----------
@@ -712,342 +762,342 @@ Set-Svc $svcManual 3
 # ---------- 9) Policies / Privacy / less background noise ----------
 Sec 'Policies (HKLM)'
 Import-Reg @'
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection]
-DoNotShowFeedbackNotifications=d:1
-DisableOneSettingsDownloads=d:1
-AllowCommercialDataPipeline=d:0
-LimitEnhancedDiagnosticDataWindowsAnalytics=d:1
-AllowDeviceNameInTelemetry=d:0
-DisableTelemetryOptInChangeNotification=d:1
-DisableTelemetryOptInSettingsUx=d:1
-LimitDiagnosticLogCollection=d:1
-LimitDumpCollection=d:1
-AllowUpdateComplianceProcessing=d:0
-AllowDesktopAnalyticsProcessing=d:0
-MicrosoftEdgeDataOptIn=d:0
-[HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection]
-AllowTelemetry=d:0
-MaxTelemetryAllowed=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\SQMClient\Windows]
-CEIPEnable=d:0
-[HKLM:\SOFTWARE\Microsoft\SQMClient\Windows]
-CEIPEnable=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppCompat]
-AITEnable=d:0
-DisableInventory=d:1
-DisablePCA=d:1
-DisableUAR=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\System]
-AllowCrossDeviceClipboard=d:0
-DisableLockScreenAppNotifications=d:1
-EnableCdp=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsStore]
-AutoDownload=d:2
-DisableOSUpgrade=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\Maps]
-AutoDownloadAndUpdateMapData=d:0
-AllowUntriggeredNetworkTrafficOnSettingsPage=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors]
-DisableLocation=d:1
-DisableLocationScripting=d:1
-DisableWindowsLocationProvider=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\TabletPC]
-PreventHandwritingDataSharing=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\HandwritingErrorReports]
-PreventHandwritingErrorReports=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\InputPersonalization]
-RestrictImplicitInkCollection=d:1
-RestrictImplicitTextCollection=d:1
-AllowInputPersonalization=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search]
-AllowCloudSearch=d:0
-AllowSearchToUseLocation=d:0
-ConnectedSearchPrivacy=d:3
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent]
-DisableWindowsSpotlightFeatures=d:1
-DisableThirdPartySuggestions=d:1
-DisableTailoredExperiencesWithDiagnosticData=d:1
-DisableCloudOptimizedContent=d:1
-DisableSpotlightCollectionOnDesktop=d:1
-DisableWindowsSpotlightOnActionCenter=d:1
-DisableWindowsSpotlightOnSettings=d:1
-DisableWindowsSpotlightWindowsWelcomeExperience=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Chat]
-ChatIcon=d:3
-[HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Device Metadata]
-PreventDeviceMetadataFromNetwork=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\MRT]
-DontReportInfectionInformation=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate]
-ExcludeWUDriversInQualityUpdate=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching]
-DontSearchWindowsUpdate=d:1
-[HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching]
-SearchOrderConfig=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\PreviewBuilds]
-AllowBuildPreview=d:0
-EnableConfigFlighting=d:0
-EnableExperimentation=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer]
-HideRecommendedSection=d:1
-HideRecentlyAddedApps=d:1
-HideRecommendedPersonalizedSites=d:1
-DisableSearchBoxSuggestions=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot]
-TurnOffWindowsCopilot=d:1
-[HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot]
-TurnOffWindowsCopilot=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI]
-DisableAIDataAnalysis=d:1
-AllowRecallEnablement=d:0
-DisableClickToDo=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Edge]
-EdgeShoppingAssistantEnabled=d:0
-PersonalizationReportingEnabled=d:0
-MetricsReportingEnabled=d:0
-DiagnosticData=d:0
-HubsSidebarEnabled=d:0
-ShowRecommendationsEnabled=d:0
-SpotlightExperiencesAndRecommendationsEnabled=d:0
-NewTabPageContentEnabled=d:0
-UserFeedbackAllowed=d:0
-SendSiteInfoToImproveServices=d:0
-WebWidgetAllowed=d:0
-EdgeFollowEnabled=d:0
-ShowMicrosoftRewards=d:0
-EdgeCollectionsEnabled=d:0
-ResolveNavigationErrorsUseWebService=d:0
-AlternateErrorPagesEnabled=d:0
-PromotionalTabsEnabled=d:0
-MicrosoftEdgeInsiderPromotionEnabled=d:0
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection]
+"DoNotShowFeedbackNotifications"=dword:00000001
+"DisableOneSettingsDownloads"=dword:00000001
+"AllowCommercialDataPipeline"=dword:00000000
+"LimitEnhancedDiagnosticDataWindowsAnalytics"=dword:00000001
+"AllowDeviceNameInTelemetry"=dword:00000000
+"DisableTelemetryOptInChangeNotification"=dword:00000001
+"DisableTelemetryOptInSettingsUx"=dword:00000001
+"LimitDiagnosticLogCollection"=dword:00000001
+"LimitDumpCollection"=dword:00000001
+"AllowUpdateComplianceProcessing"=dword:00000000
+"AllowDesktopAnalyticsProcessing"=dword:00000000
+"MicrosoftEdgeDataOptIn"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection]
+"AllowTelemetry"=dword:00000000
+"MaxTelemetryAllowed"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\SQMClient\Windows]
+"CEIPEnable"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\SQMClient\Windows]
+"CEIPEnable"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\AppCompat]
+"AITEnable"=dword:00000000
+"DisableInventory"=dword:00000001
+"DisablePCA"=dword:00000001
+"DisableUAR"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\System]
+"AllowCrossDeviceClipboard"=dword:00000000
+"DisableLockScreenAppNotifications"=dword:00000001
+"EnableCdp"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\WindowsStore]
+"AutoDownload"=dword:00000002
+"DisableOSUpgrade"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Maps]
+"AutoDownloadAndUpdateMapData"=dword:00000000
+"AllowUntriggeredNetworkTrafficOnSettingsPage"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors]
+"DisableLocation"=dword:00000001
+"DisableLocationScripting"=dword:00000001
+"DisableWindowsLocationProvider"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\TabletPC]
+"PreventHandwritingDataSharing"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\HandwritingErrorReports]
+"PreventHandwritingErrorReports"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\InputPersonalization]
+"RestrictImplicitInkCollection"=dword:00000001
+"RestrictImplicitTextCollection"=dword:00000001
+"AllowInputPersonalization"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Search]
+"AllowCloudSearch"=dword:00000000
+"AllowSearchToUseLocation"=dword:00000000
+"ConnectedSearchPrivacy"=dword:00000003
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\CloudContent]
+"DisableWindowsSpotlightFeatures"=dword:00000001
+"DisableThirdPartySuggestions"=dword:00000001
+"DisableTailoredExperiencesWithDiagnosticData"=dword:00000001
+"DisableCloudOptimizedContent"=dword:00000001
+"DisableSpotlightCollectionOnDesktop"=dword:00000001
+"DisableWindowsSpotlightOnActionCenter"=dword:00000001
+"DisableWindowsSpotlightOnSettings"=dword:00000001
+"DisableWindowsSpotlightWindowsWelcomeExperience"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Chat]
+"ChatIcon"=dword:00000003
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Device Metadata]
+"PreventDeviceMetadataFromNetwork"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\MRT]
+"DontReportInfectionInformation"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate]
+"ExcludeWUDriversInQualityUpdate"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DriverSearching]
+"DontSearchWindowsUpdate"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching]
+"SearchOrderConfig"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\PreviewBuilds]
+"AllowBuildPreview"=dword:00000000
+"EnableConfigFlighting"=dword:00000000
+"EnableExperimentation"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Explorer]
+"HideRecommendedSection"=dword:00000001
+"HideRecentlyAddedApps"=dword:00000001
+"HideRecommendedPersonalizedSites"=dword:00000001
+"DisableSearchBoxSuggestions"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot]
+"TurnOffWindowsCopilot"=dword:00000001
+[HKEY_CURRENT_USER\Software\Policies\Microsoft\Windows\WindowsCopilot]
+"TurnOffWindowsCopilot"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\WindowsAI]
+"DisableAIDataAnalysis"=dword:00000001
+"AllowRecallEnablement"=dword:00000000
+"DisableClickToDo"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Edge]
+"EdgeShoppingAssistantEnabled"=dword:00000000
+"PersonalizationReportingEnabled"=dword:00000000
+"MetricsReportingEnabled"=dword:00000000
+"DiagnosticData"=dword:00000000
+"HubsSidebarEnabled"=dword:00000000
+"ShowRecommendationsEnabled"=dword:00000000
+"SpotlightExperiencesAndRecommendationsEnabled"=dword:00000000
+"NewTabPageContentEnabled"=dword:00000000
+"UserFeedbackAllowed"=dword:00000000
+"SendSiteInfoToImproveServices"=dword:00000000
+"WebWidgetAllowed"=dword:00000000
+"EdgeFollowEnabled"=dword:00000000
+"ShowMicrosoftRewards"=dword:00000000
+"EdgeCollectionsEnabled"=dword:00000000
+"ResolveNavigationErrorsUseWebService"=dword:00000000
+"AlternateErrorPagesEnabled"=dword:00000000
+"PromotionalTabsEnabled"=dword:00000000
+"MicrosoftEdgeInsiderPromotionEnabled"=dword:00000000
 '@
 
 Sec 'Privacy/ads/app suggestions (HKCU)'
 Import-Reg @'
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\Search]
-SearchboxTaskbarMode=d:0
-BingSearchEnabled=d:0
-CortanaConsent=d:0
-AllowSearchToUseLocation=d:0
-DeviceHistoryEnabled=d:0
-HistoryViewEnabled=d:0
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\SearchSettings]
-IsDynamicSearchBoxEnabled=d:0
-IsDeviceSearchHistoryEnabled=d:0
-IsAADCloudSearchEnabled=d:0
-IsMSACloudSearchEnabled=d:0
-[HKCU:\Software\Policies\Microsoft\Windows\Explorer]
-DisableSearchBoxSuggestions=d:1
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy]
-TailoredExperiencesWithDiagnosticDataEnabled=d:0
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo]
-Enabled=d:0
-[HKCU:\Control Panel\International\User Profile]
-HttpAcceptLanguageOptOut=d:1
-[HKCU:\Software\Microsoft\Input\TIPC]
-Enabled=d:0
-[HKCU:\Software\Microsoft\InputPersonalization]
-RestrictImplicitInkCollection=d:1
-RestrictImplicitTextCollection=d:1
-[HKCU:\Software\Microsoft\InputPersonalization\TrainedDataStore]
-HarvestContacts=d:0
-[HKCU:\Software\Microsoft\Personalization\Settings]
-AcceptedPrivacyPolicy=d:0
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement]
-ScoobeSystemSettingEnabled=d:0
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager]
-ContentDeliveryAllowed=d:0
-FeatureManagementEnabled=d:0
-OemPreInstalledAppsEnabled=d:0
-PreInstalledAppsEnabled=d:0
-PreInstalledAppsEverEnabled=d:0
-RotatingLockScreenEnabled=d:0
-RotatingLockScreenOverlayEnabled=d:0
-SilentInstalledAppsEnabled=d:0
-SlideshowEnabled=d:0
-SoftLandingEnabled=d:0
-SystemPaneSuggestionsEnabled=d:0
-SubscribedContentEnabled=d:0
-SubscribedContent-202914Enabled=d:0
-SubscribedContent-280810Enabled=d:0
-SubscribedContent-280811Enabled=d:0
-SubscribedContent-280813Enabled=d:0
-SubscribedContent-280814Enabled=d:0
-SubscribedContent-280815Enabled=d:0
-SubscribedContent-280817Enabled=d:0
-SubscribedContent-310091Enabled=d:0
-SubscribedContent-310092Enabled=d:0
-SubscribedContent-310093Enabled=d:0
-SubscribedContent-314558Enabled=d:0
-SubscribedContent-314559Enabled=d:0
-SubscribedContent-314562Enabled=d:0
-SubscribedContent-314563Enabled=d:0
-SubscribedContent-338380Enabled=d:0
-SubscribedContent-338381Enabled=d:0
-SubscribedContent-338387Enabled=d:0
-SubscribedContent-338388Enabled=d:0
-SubscribedContent-338389Enabled=d:0
-SubscribedContent-338393Enabled=d:0
-SubscribedContent-346480Enabled=d:0
-SubscribedContent-346481Enabled=d:0
-SubscribedContent-353694Enabled=d:0
-SubscribedContent-353695Enabled=d:0
-SubscribedContent-353696Enabled=d:0
-SubscribedContent-353697Enabled=d:0
-SubscribedContent-353698Enabled=d:0
-SubscribedContent-353699Enabled=d:0
-SubscribedContent-88000044Enabled=d:0
-SubscribedContent-88000045Enabled=d:0
-SubscribedContent-88000105Enabled=d:0
-SubscribedContent-88000106Enabled=d:0
-SubscribedContent-88000161Enabled=d:0
-SubscribedContent-88000162Enabled=d:0
-SubscribedContent-88000163Enabled=d:0
-SubscribedContent-88000164Enabled=d:0
-SubscribedContent-88000165Enabled=d:0
-SubscribedContent-88000166Enabled=d:0
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Search]
+"SearchboxTaskbarMode"=dword:00000000
+"BingSearchEnabled"=dword:00000000
+"CortanaConsent"=dword:00000000
+"AllowSearchToUseLocation"=dword:00000000
+"DeviceHistoryEnabled"=dword:00000000
+"HistoryViewEnabled"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\SearchSettings]
+"IsDynamicSearchBoxEnabled"=dword:00000000
+"IsDeviceSearchHistoryEnabled"=dword:00000000
+"IsAADCloudSearchEnabled"=dword:00000000
+"IsMSACloudSearchEnabled"=dword:00000000
+[HKEY_CURRENT_USER\Software\Policies\Microsoft\Windows\Explorer]
+"DisableSearchBoxSuggestions"=dword:00000001
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Privacy]
+"TailoredExperiencesWithDiagnosticDataEnabled"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo]
+"Enabled"=dword:00000000
+[HKEY_CURRENT_USER\Control Panel\International\User Profile]
+"HttpAcceptLanguageOptOut"=dword:00000001
+[HKEY_CURRENT_USER\Software\Microsoft\Input\TIPC]
+"Enabled"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\InputPersonalization]
+"RestrictImplicitInkCollection"=dword:00000001
+"RestrictImplicitTextCollection"=dword:00000001
+[HKEY_CURRENT_USER\Software\Microsoft\InputPersonalization\TrainedDataStore]
+"HarvestContacts"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\Personalization\Settings]
+"AcceptedPrivacyPolicy"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement]
+"ScoobeSystemSettingEnabled"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager]
+"ContentDeliveryAllowed"=dword:00000000
+"FeatureManagementEnabled"=dword:00000000
+"OemPreInstalledAppsEnabled"=dword:00000000
+"PreInstalledAppsEnabled"=dword:00000000
+"PreInstalledAppsEverEnabled"=dword:00000000
+"RotatingLockScreenEnabled"=dword:00000000
+"RotatingLockScreenOverlayEnabled"=dword:00000000
+"SilentInstalledAppsEnabled"=dword:00000000
+"SlideshowEnabled"=dword:00000000
+"SoftLandingEnabled"=dword:00000000
+"SystemPaneSuggestionsEnabled"=dword:00000000
+"SubscribedContentEnabled"=dword:00000000
+"SubscribedContent-202914Enabled"=dword:00000000
+"SubscribedContent-280810Enabled"=dword:00000000
+"SubscribedContent-280811Enabled"=dword:00000000
+"SubscribedContent-280813Enabled"=dword:00000000
+"SubscribedContent-280814Enabled"=dword:00000000
+"SubscribedContent-280815Enabled"=dword:00000000
+"SubscribedContent-280817Enabled"=dword:00000000
+"SubscribedContent-310091Enabled"=dword:00000000
+"SubscribedContent-310092Enabled"=dword:00000000
+"SubscribedContent-310093Enabled"=dword:00000000
+"SubscribedContent-314558Enabled"=dword:00000000
+"SubscribedContent-314559Enabled"=dword:00000000
+"SubscribedContent-314562Enabled"=dword:00000000
+"SubscribedContent-314563Enabled"=dword:00000000
+"SubscribedContent-338380Enabled"=dword:00000000
+"SubscribedContent-338381Enabled"=dword:00000000
+"SubscribedContent-338387Enabled"=dword:00000000
+"SubscribedContent-338388Enabled"=dword:00000000
+"SubscribedContent-338389Enabled"=dword:00000000
+"SubscribedContent-338393Enabled"=dword:00000000
+"SubscribedContent-346480Enabled"=dword:00000000
+"SubscribedContent-346481Enabled"=dword:00000000
+"SubscribedContent-353694Enabled"=dword:00000000
+"SubscribedContent-353695Enabled"=dword:00000000
+"SubscribedContent-353696Enabled"=dword:00000000
+"SubscribedContent-353697Enabled"=dword:00000000
+"SubscribedContent-353698Enabled"=dword:00000000
+"SubscribedContent-353699Enabled"=dword:00000000
+"SubscribedContent-88000044Enabled"=dword:00000000
+"SubscribedContent-88000045Enabled"=dword:00000000
+"SubscribedContent-88000105Enabled"=dword:00000000
+"SubscribedContent-88000106Enabled"=dword:00000000
+"SubscribedContent-88000161Enabled"=dword:00000000
+"SubscribedContent-88000162Enabled"=dword:00000000
+"SubscribedContent-88000163Enabled"=dword:00000000
+"SubscribedContent-88000164Enabled"=dword:00000000
+"SubscribedContent-88000165Enabled"=dword:00000000
+"SubscribedContent-88000166Enabled"=dword:00000000
 '@
 
 # ---------- 9.5) Extra GPEDIT settings (written directly to Policies, some work on Home / no QoS) ----------
 Sec 'GPEDIT extras'
 Import-Reg @'
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization]
-DOPercentageMaxBackgroundBandwidth=d:10
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate]
-SetActiveHours=d:1
-ActiveHoursStart=d:10
-ActiveHoursEnd=d:4
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Scan]
-LowCpuPriority=d:1
-AvgCPULoadFactor=d:10
-ScanOnlyIfIdle=d:1
-DisableCatchupFullScan=d:1
-DisableCatchupQuickScan=d:1
-RandomizeScheduleTaskTimes=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\TCPIP\v6Transition]
-Teredo_State=s:Disabled
-6to4_State=s:Disabled
-ISATAP_State=s:Disabled
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\LLTD]
-EnableLLTDIO=d:0
-AllowLLTDIOOnDomain=d:0
-AllowLLTDIOOnPublicNet=d:0
-ProhibitLLTDIOOnPrivateNet=d:1
-EnableRspndr=d:0
-AllowRspndrOnDomain=d:0
-AllowRspndrOnPublicNet=d:0
-ProhibitRspndrOnPrivateNet=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\WCN\Registrars]
-EnableRegistrars=d:0
-DisableUPnPRegistrar=d:1
-DisableInBand802DOT11Registrar=d:1
-DisableFlashConfigRegistrar=d:1
-DisableWPDRegistrar=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\WCN\UI]
-DisableWcnUi=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Peernet]
-Disabled=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\PeerDist\Service]
-Enable=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\Network Connections]
-NC_AllowNetBridge_NLA=d:0
-NC_ShowSharedAccessUI=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\NetCache]
-Enabled=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient]
-DisableDynamicUpdate=d:1
-RegisterReverseLookup=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\System]
-DisableBkGndGroupPolicy=d:1
-EnableFontProviders=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\StorageHealth]
-AllowDiskHealthModelUpdates=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\StorageSense]
-AllowStorageSenseGlobal=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\WDI\{9c5a40da-b965-4fc3-8781-88dd50a6299d}]
-ScenarioExecutionEnabled=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\ScriptedDiagnosticsProvider\Policy]
-EnableQueryRemoteServer=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting]
-DontSendAdditionalData=d:1
-LoggingDisabled=d:1
-DontShowUI=d:1
-[HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting]
-Disabled=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\EventViewer]
-MicrosoftEventVwrDisableLinks=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Assistance\Client\1.0]
-NoImplicitFeedback=d:1
-NoOnlineAssist=d:1
-NoExplicitFeedback=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\Registration Wizard Control]
-NoRegistration=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\SearchCompanion]
-DisableContentFileUpdates=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Messenger\Client]
-CEIP=d:2
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\Internet Connection Wizard]
-ExitOnMSICW=d:1
-[HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer]
-NoInternetOpenWith=d:1
-NoUseStoreOpenWith=d:1
-NoWebServices=d:1
-NoPublishingWizard=d:1
-NoOnlinePrintsWizard=d:1
-NoDriveTypeAutoRun=d:255
-NoAutorun=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\DWM]
-DisallowAnimations=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\WindowsInkWorkspace]
-AllowWindowsInkWorkspace=d:0
-AllowSuggestedAppsInWindowsInkWorkspace=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\WindowsMediaPlayer]
-PreventCDDVDMetadataRetrieval=d:1
-PreventMusicFileMetadataRetrieval=d:1
-PreventRadioPresetsRetrieval=d:1
-DisableAutoUpdate=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search]
-EnableDynamicContentInWSB=d:0
-AllowIndexingEncryptedStoresOrItems=d:0
-PreventRemoteQueries=d:1
-DisableRemovableDriveIndexing=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection]
-DisableEnterpriseAuthProxy=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy]
-LetAppsGetDiagnosticInfo=d:2
-LetAppsActivateWithVoice=d:2
-LetAppsActivateWithVoiceAboveLock=d:2
-LetAppsSyncWithDevices=d:2
-LetAppsAccessTrustedDevices=d:2
-[HKCU:\Software\Policies\Microsoft\Windows\CurrentVersion\PushNotifications]
-NoToastApplicationNotification=d:1
-NoTileApplicationNotification=d:1
-NoToastApplicationNotificationOnLockScreen=d:1
-[HKCU:\Software\Policies\Microsoft\Windows\CloudContent]
-DisableWindowsSpotlightFeatures=d:1
-DisableThirdPartySuggestions=d:1
-DisableTailoredExperiencesWithDiagnosticData=d:1
-ConfigureWindowsSpotlight=d:2
-IncludeEnterpriseSpotlight=d:0
-[HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer]
-NoInstrumentation=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceGuard]
-EnableVirtualizationBasedSecurity=d:0
-HypervisorEnforcedCodeIntegrity=d:0
-HVCIMATRequired=d:0
-LsaCfgFlags=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR]
-AllowGameDVR=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\System]
-EnableSmartScreen=d:0
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive]
-DisableFileSyncNGSC=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy]
-LetAppsRunInBackground=d:2
-[HKLM:\SOFTWARE\Policies\Microsoft\SystemCertificates\AuthRoot]
-DisableRootAutoUpdate=d:1
-[HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU]
-NoAutoRebootWithLoggedOnUsers=d:1
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization]
+"DOPercentageMaxBackgroundBandwidth"=dword:0000000a
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate]
+"SetActiveHours"=dword:00000001
+"ActiveHoursStart"=dword:0000000a
+"ActiveHoursEnd"=dword:00000004
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows Defender\Scan]
+"LowCpuPriority"=dword:00000001
+"AvgCPULoadFactor"=dword:0000000a
+"ScanOnlyIfIdle"=dword:00000001
+"DisableCatchupFullScan"=dword:00000001
+"DisableCatchupQuickScan"=dword:00000001
+"RandomizeScheduleTaskTimes"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\TCPIP\v6Transition]
+"Teredo_State"="Disabled"
+"6to4_State"="Disabled"
+"ISATAP_State"="Disabled"
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\LLTD]
+"EnableLLTDIO"=dword:00000000
+"AllowLLTDIOOnDomain"=dword:00000000
+"AllowLLTDIOOnPublicNet"=dword:00000000
+"ProhibitLLTDIOOnPrivateNet"=dword:00000001
+"EnableRspndr"=dword:00000000
+"AllowRspndrOnDomain"=dword:00000000
+"AllowRspndrOnPublicNet"=dword:00000000
+"ProhibitRspndrOnPrivateNet"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\WCN\Registrars]
+"EnableRegistrars"=dword:00000000
+"DisableUPnPRegistrar"=dword:00000001
+"DisableInBand802DOT11Registrar"=dword:00000001
+"DisableFlashConfigRegistrar"=dword:00000001
+"DisableWPDRegistrar"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\WCN\UI]
+"DisableWcnUi"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Peernet]
+"Disabled"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\PeerDist\Service]
+"Enable"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Network Connections]
+"NC_AllowNetBridge_NLA"=dword:00000000
+"NC_ShowSharedAccessUI"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\NetCache]
+"Enabled"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient]
+"DisableDynamicUpdate"=dword:00000001
+"RegisterReverseLookup"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\System]
+"DisableBkGndGroupPolicy"=dword:00000001
+"EnableFontProviders"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\StorageHealth]
+"AllowDiskHealthModelUpdates"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\StorageSense]
+"AllowStorageSenseGlobal"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\WDI\{9c5a40da-b965-4fc3-8781-88dd50a6299d}]
+"ScenarioExecutionEnabled"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\ScriptedDiagnosticsProvider\Policy]
+"EnableQueryRemoteServer"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting]
+"DontSendAdditionalData"=dword:00000001
+"LoggingDisabled"=dword:00000001
+"DontShowUI"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\Windows Error Reporting]
+"Disabled"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\EventViewer]
+"MicrosoftEventVwrDisableLinks"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Assistance\Client\1.0]
+"NoImplicitFeedback"=dword:00000001
+"NoOnlineAssist"=dword:00000001
+"NoExplicitFeedback"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Registration Wizard Control]
+"NoRegistration"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\SearchCompanion]
+"DisableContentFileUpdates"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Messenger\Client]
+"CEIP"=dword:00000002
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Internet Connection Wizard]
+"ExitOnMSICW"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer]
+"NoInternetOpenWith"=dword:00000001
+"NoUseStoreOpenWith"=dword:00000001
+"NoWebServices"=dword:00000001
+"NoPublishingWizard"=dword:00000001
+"NoOnlinePrintsWizard"=dword:00000001
+"NoDriveTypeAutoRun"=dword:000000ff
+"NoAutorun"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DWM]
+"DisallowAnimations"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\WindowsInkWorkspace]
+"AllowWindowsInkWorkspace"=dword:00000000
+"AllowSuggestedAppsInWindowsInkWorkspace"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\WindowsMediaPlayer]
+"PreventCDDVDMetadataRetrieval"=dword:00000001
+"PreventMusicFileMetadataRetrieval"=dword:00000001
+"PreventRadioPresetsRetrieval"=dword:00000001
+"DisableAutoUpdate"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Search]
+"EnableDynamicContentInWSB"=dword:00000000
+"AllowIndexingEncryptedStoresOrItems"=dword:00000000
+"PreventRemoteQueries"=dword:00000001
+"DisableRemovableDriveIndexing"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection]
+"DisableEnterpriseAuthProxy"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy]
+"LetAppsGetDiagnosticInfo"=dword:00000002
+"LetAppsActivateWithVoice"=dword:00000002
+"LetAppsActivateWithVoiceAboveLock"=dword:00000002
+"LetAppsSyncWithDevices"=dword:00000002
+"LetAppsAccessTrustedDevices"=dword:00000002
+[HKEY_CURRENT_USER\Software\Policies\Microsoft\Windows\CurrentVersion\PushNotifications]
+"NoToastApplicationNotification"=dword:00000001
+"NoTileApplicationNotification"=dword:00000001
+"NoToastApplicationNotificationOnLockScreen"=dword:00000001
+[HKEY_CURRENT_USER\Software\Policies\Microsoft\Windows\CloudContent]
+"DisableWindowsSpotlightFeatures"=dword:00000001
+"DisableThirdPartySuggestions"=dword:00000001
+"DisableTailoredExperiencesWithDiagnosticData"=dword:00000001
+"ConfigureWindowsSpotlight"=dword:00000002
+"IncludeEnterpriseSpotlight"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer]
+"NoInstrumentation"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DeviceGuard]
+"EnableVirtualizationBasedSecurity"=dword:00000000
+"HypervisorEnforcedCodeIntegrity"=dword:00000000
+"HVCIMATRequired"=dword:00000000
+"LsaCfgFlags"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\GameDVR]
+"AllowGameDVR"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\System]
+"EnableSmartScreen"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\OneDrive]
+"DisableFileSyncNGSC"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy]
+"LetAppsRunInBackground"=dword:00000002
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\SystemCertificates\AuthRoot]
+"DisableRootAutoUpdate"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU]
+"NoAutoRebootWithLoggedOnUsers"=dword:00000001
 '@
 
 # ---------- 10) Remove previously created Power Plan + Timer Resolution 0.5ms ----------
@@ -1095,6 +1145,359 @@ try {
     [void][Seek.TimerQ]::NtQueryTimerResolution([ref]$tLo, [ref]$tHi, [ref]$tCur)
     Write-Host ("  Timer now {0:N3} ms (finest this PC supports {1:N3} ms) - will be set to 0.5ms automatically after restart" -f ($tCur / 10000), ($tHi / 10000)) -F DarkGray
 } catch {}
+
+# ---------- 10.5) ULTRA+ extras: NIC power/RSC, network, input, fullscreen/GPU path, policies, power values, tasks (NO QoS) ----------
+Sec 'ULTRA+ NIC (RSC / RSS / power save)'
+$nic3 = @{
+ '*RscIPv4'=0; '*RscIPv6'=0; '*IPChecksumOffloadIPv4'=0; '*LsoV1IPv4'=0; '*RSS'=1; '*NumRssQueues'=2
+ '*WakeOnMagicPacket'=0; '*WakeOnPattern'=0; '*PMARPOffload'=0; '*PMNSOffload'=0; 'EnablePME'=0
+ 'PowerSavingMode'=0; 'ULPMode'=0; 'EnableGreenEthernet'=0; 'AdvancedEEE'=0; 'EEELinkAdvertisement'=0
+ 'ReduceSpeedOnPowerDown'=0; 'EnableConnectedPowerGating'=0; 'EnableDynamicPowerGating'=0; 'EnableSavePowerNow'=0
+ 'NicAutoPowerSaver'=0; 'S5WakeOnLan'=0; 'WakeOnLink'=0; '*SelectiveSuspend'=0; 'ITR'=0
+ 'MIMOPowerSaveMode'=3; 'uAPSDSupport'=0; 'ThroughputBoosterEnabled'=1
+}
+foreach ($a in $adapters) {
+    foreach ($p in Get-NetAdapterAdvancedProperty -Name $a.Name -AllProperties -EA SilentlyContinue) {
+        $kw = $p.RegistryKeyword
+        if (-not $kw -or -not $nic3.ContainsKey($kw)) { continue }
+        try {
+            $id = "nic|$($a.Name)|$kw"
+            if (-not $bk.ContainsKey($id)) { $bk[$id] = @($p.RegistryValue) }
+            $p | Set-NetAdapterAdvancedProperty -RegistryValue "$($nic3[$kw])" -NoRestart -EA Stop
+            $script:ok++
+        } catch { $script:skip++ }
+    }
+}
+
+Sec 'ULTRA+ network (RSC / heuristics / DNS / DO)'
+try {
+    $og = Get-NetOffloadGlobalSetting -EA Stop
+    foreach ($n in 'ReceiveSegmentCoalescing', 'PacketCoalescingFilter') {
+        $id = "off|$n"
+        if (-not $bk.ContainsKey($id)) { $bk[$id] = "$($og.$n)" }
+        $h = @{ $n = 'Disabled' }; Set-NetOffloadGlobalSetting @h -EA Stop; $script:ok++
+    }
+} catch { $script:skip++ }
+$net2 = @(
+ 'tcp set global rsc=disabled|tcp set global rsc=default',
+ 'tcp set global rss=enabled|tcp set global rss=default',
+ 'tcp set global initialrto=2000|tcp set global initialrto=3000',
+ 'tcp set global timestamps=disabled|tcp set global timestamps=default',
+ 'tcp set heuristics disabled|tcp set heuristics default',
+ 'ip set global icmpredirects=disabled|ip set global icmpredirects=enabled'
+)
+foreach ($pair in $net2) {
+    $do, $undoCmd = $pair -split '\|'
+    $x = $do -split ' '; & netsh int @x 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { $bk["cmd|$do"] = $undoCmd; $script:ok++ } else { $script:skip++ }
+}
+Import-Reg @'
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\AFD\Parameters]
+"DefaultSendWindow"=dword:00020000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient]
+"EnableMulticast"=dword:00000000
+"DisableSmartNameResolution"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization]
+"DODownloadMode"=dword:00000000
+'@
+
+Sec 'ULTRA+ input / fullscreen / background'
+Import-Reg @'
+[HKEY_CURRENT_USER\Control Panel\Mouse]
+"MouseSensitivity"="10"
+"SnapToDefaultButton"="0"
+"MouseTrails"="0"
+[HKEY_CURRENT_USER\Control Panel\Accessibility\StickyKeys]
+"Flags"="506"
+[HKEY_CURRENT_USER\Control Panel\Accessibility\Keyboard Response]
+"Flags"="122"
+[HKEY_CURRENT_USER\Control Panel\Accessibility\ToggleKeys]
+"Flags"="58"
+[HKEY_CURRENT_USER\Control Panel\Accessibility\MouseKeys]
+"Flags"="58"
+[HKEY_CURRENT_USER\Control Panel\Desktop]
+"MenuShowDelay"="0"
+[HKEY_CURRENT_USER\System\GameConfigStore]
+"GameDVR_Enabled"=dword:00000000
+"GameDVR_FSEBehaviorMode"=dword:00000002
+"GameDVR_HonorUserFSEBehaviorMode"=dword:00000001
+"GameDVR_DXGIHonorFSEWindowsCompatible"=dword:00000001
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\GameDVR]
+"AppCaptureEnabled"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\GameBar]
+"UseNexusForGameBarEnabled"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\DirectX\UserGpuPreferences]
+"DirectXUserGlobalSettings"="SwapEffectUpgradeEnable=1;"
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications]
+"GlobalUserDisabled"=dword:00000001
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Search]
+"BackgroundAppGlobalToggle"=dword:00000000
+'@
+
+Sec 'ULTRA+ FiveM process / GPU path'
+# dwm.exe = the compositor that presents every frame: High CPU + High IO priority
+Set-Many "$ifeo\dwm.exe\PerfOptions" @{ CpuPriorityClass=3; IoPriority=3; PagePriority=5 }
+$lay = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers'
+$gpr = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
+foreach ($e in $fm) {
+    if ($e.Name -like '*GTAProcess.exe') {
+        Set-Many "$ifeo\$($e.Name)\PerfOptions" @{ CpuPriorityClass=3; IoPriority=3 }    # game process: High (not Realtime)
+        Set-Reg $gpr $e.FullName 'GpuPreference=2;' 'String'                              # high-performance GPU (matters on laptops / iGPU+dGPU)
+    }
+    if ($e.Name -like '*GTAProcess.exe' -or $e.Name -eq 'FiveM.exe') {
+        Set-Reg $lay $e.FullName '~ DISABLEDXMAXIMIZEDWINDOWEDMODE' 'String'             # = "Disable fullscreen optimizations" on the exe
+    }
+}
+if (Test-Path -LiteralPath "$svc\nvlddmkm") {
+    Set-Reg "$svc\nvlddmkm" RmGpsPsEnablePerCpuCoreDpc 1
+    Set-Reg "$svc\nvlddmkm\Global\NVTweak" DisplayPowerSaving 0
+}
+
+Sec 'ULTRA+ policies (gpedit)'
+Import-Reg @'
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\System]
+"EnableActivityFeed"=dword:00000000
+"PublishUserActivities"=dword:00000000
+"UploadUserActivities"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Search]
+"AllowCortana"=dword:00000000
+"ConnectedSearchUseWeb"=dword:00000000
+"DisableWebSearch"=dword:00000001
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds]
+"EnableFeeds"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Dsh]
+"AllowNewsAndInterests"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Speech]
+"AllowSpeechModelUpdate"=dword:00000000
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance]
+"MaintenanceDisabled"=dword:00000001
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\DeviceGuard]
+"EnableVirtualizationBasedSecurity"=dword:00000000
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity]
+"Enabled"=dword:00000000
+'@
+if ($CpuMitigationsOff) {
+    $mm = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'
+    Set-Reg $mm FeatureSettingsOverride 3
+    Set-Reg $mm FeatureSettingsOverrideMask 3
+}
+
+Sec 'ULTRA+ power values (active plan, no new plan)'
+$aplan = ''
+try { $m = [regex]::Match("$(powercfg /getactivescheme)", '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'); if ($m.Success) { $aplan = $m.Value } } catch {}
+$hasBat = $false; try { $hasBat = [bool](Get-CimInstance Win32_Battery -EA Stop) } catch {}    # laptop: leave the on-battery (DC) values alone
+function Set-Pcfg($Sub, $Set, $Val) {
+    if (-not $aplan) { $script:skip++; return }
+    try {
+        $id = "pcfg|$aplan|$Sub|$Set"
+        if (-not $bk.ContainsKey($id)) {
+            $q = @(powercfg /query $aplan $Sub $Set 2>$null | Where-Object { $_ -match '0x[0-9a-fA-F]{8}\s*$' })
+            if ($q.Count -lt 2) { $script:skip++; return }
+            $ac = [Convert]::ToUInt32([regex]::Match($q[$q.Count - 2], '0x([0-9a-fA-F]{8})\s*$').Groups[1].Value, 16)
+            $dc = [Convert]::ToUInt32([regex]::Match($q[$q.Count - 1], '0x([0-9a-fA-F]{8})\s*$').Groups[1].Value, 16)
+            $bk[$id] = @{ AC = [int64]$ac; DC = [int64]$dc }
+        }
+        powercfg /setacvalueindex $aplan $Sub $Set $Val 2>&1 | Out-Null; $okAc = ($LASTEXITCODE -eq 0)
+        if (-not $hasBat) { powercfg /setdcvalueindex $aplan $Sub $Set $Val 2>&1 | Out-Null }
+        if ($okAc) { $script:ok++ } else { $script:skip++ }
+    } catch { $script:skip++ }
+}
+$cpuSub = '54533251-82be-4824-96c1-47b60b740d00'
+Set-Pcfg $cpuSub '893dee8e-2bef-41e0-89c6-b55d0929964c' 100     # min processor state 100%
+Set-Pcfg $cpuSub 'bc5038f7-23e0-4960-96da-33abaf5935ec' 100     # max processor state 100%
+# dual-chiplet X3D: AMD's V-Cache driver uses core parking to keep games on the cache chiplet, so parking is left alone there (the SeekX3d task pins FiveM explicitly)
+if (-not $x3dDual) { Set-Pcfg $cpuSub '0cc5b647-c1df-4637-891a-dec35c318583' 100 }     # core parking: min cores 100% (no parking)
+if (-not $x3dDual) { Set-Pcfg $cpuSub 'ea062031-0e34-4ff1-9b6d-eb1059334028' 100 }     # core parking: max cores 100%
+Set-Pcfg $cpuSub 'be337238-0d82-4146-a960-4f3749d470c7' 2       # boost mode: aggressive
+Set-Pcfg $cpuSub '45bcc044-d885-43e2-8605-ee0ec6e96b59' 100     # boost policy 100%
+Set-Pcfg $cpuSub '36687f9e-e3a5-4dbf-b1dc-15eb381c6863' 0       # energy/performance preference: performance
+Set-Pcfg $cpuSub '465e1f50-b610-473a-ab58-00d1077dc418' 2       # perf increase policy: rocket
+if ($CpuIdleOff) { Set-Pcfg $cpuSub '5d76a2ca-e8c0-402f-a133-2158492d58ad' 1 }    # processor idle disable (harsh switch)
+Set-Pcfg '501a4d13-42af-4429-9fd1-a8218c268e20' 'ee12f906-d277-404b-b6da-e5fa1a576df5' 0      # PCIe link state power management: off
+Set-Pcfg '2a737441-1930-4402-8d77-b2bebba308a3' '48e6b7a6-50f5-4782-a5d4-53bb8f07e226' 0      # USB selective suspend: disabled
+Set-Pcfg '2a737441-1930-4402-8d77-b2bebba308a3' 'd4e98f31-5ffe-4ce1-be31-1b38b384c009' 0      # USB 3 link power management: off
+Set-Pcfg '0012ee47-9041-4b5d-9b77-535fba8b1442' '6738e2c4-e8a5-4a42-b16a-e040e769756e' 0      # disk: never turn off
+Set-Pcfg '19cbb8fa-5279-450e-9fac-8a3d5fedd0c1' '12bbebe6-58d6-4636-95bb-3217ef867c1a' 0      # Wi-Fi power saving: maximum performance
+if ($aplan) { try { powercfg /setactive $aplan 2>&1 | Out-Null } catch {} }
+
+Sec 'ULTRA+ scheduled tasks (telemetry / maintenance)'
+$tasks = @(
+ '\Microsoft\Windows\Application Experience\|Microsoft Compatibility Appraiser',
+ '\Microsoft\Windows\Application Experience\|ProgramDataUpdater',
+ '\Microsoft\Windows\Application Experience\|StartupAppTask',
+ '\Microsoft\Windows\Customer Experience Improvement Program\|Consolidator',
+ '\Microsoft\Windows\Customer Experience Improvement Program\|UsbCeip',
+ '\Microsoft\Windows\Customer Experience Improvement Program\|KernelCeipTask',
+ '\Microsoft\Windows\Windows Error Reporting\|QueueReporting',
+ '\Microsoft\Windows\DiskDiagnostic\|Microsoft-Windows-DiskDiagnosticDataCollector',
+ '\Microsoft\Windows\Feedback\Siuf\|DmClient',
+ '\Microsoft\Windows\Feedback\Siuf\|DmClientOnScenarioDownload',
+ '\Microsoft\Windows\Maps\|MapsUpdateTask',
+ '\Microsoft\Windows\Maps\|MapsToastTask'
+)
+foreach ($tk in $tasks) {
+    $tp, $tn = $tk -split '\|'
+    try {
+        $st = Get-ScheduledTask -TaskPath $tp -TaskName $tn -EA Stop
+        if ($st.State -ne 'Disabled') {
+            $bk["task|$tp|$tn"] = 1
+            Disable-ScheduledTask -TaskPath $tp -TaskName $tn -EA Stop | Out-Null
+            $script:ok++
+        }
+    } catch { $script:skip++ }
+}
+
+# ---------- 10.6) UDP-only pass (FiveM game traffic is UDP): NIC UDP offloads, RSS off core 0, fewer NDIS filters, less UDP discovery noise (NO QoS) ----------
+Sec 'UDP: NIC offloads / power (extra)'
+$nic4 = @{ '*UsoIPv4'=0; '*UsoIPv6'=0; 'GigaLite'=0; 'AutoPowerSaveModeEnabled'=0 }
+foreach ($a in $adapters) {
+    foreach ($p in Get-NetAdapterAdvancedProperty -Name $a.Name -AllProperties -EA SilentlyContinue) {
+        $kw = $p.RegistryKeyword
+        if (-not $kw -or -not $nic4.ContainsKey($kw)) { continue }
+        try {
+            $id = "nic|$($a.Name)|$kw"
+            if (-not $bk.ContainsKey($id)) { $bk[$id] = @($p.RegistryValue) }
+            $p | Set-NetAdapterAdvancedProperty -RegistryValue "$($nic4[$kw])" -NoRestart -EA Stop
+            $script:ok++
+        } catch { $script:skip++ }
+    }
+}
+
+Sec 'UDP: NIC interrupts off core 0 (6+ logical CPUs)'
+if ([Environment]::ProcessorCount -ge 6) {
+    foreach ($a in $adapters) {
+        try {
+            $r = Get-NetAdapterRss -Name $a.Name -EA Stop
+            if (-not $r.Enabled) { continue }
+            $id = "rss|$($a.Name)"
+            if (-not $bk.ContainsKey($id)) { $bk[$id] = @{ Base = [int]$r.BaseProcessorNumber; Max = [int]$r.MaxProcessors } }
+            Set-NetAdapterRss -Name $a.Name -BaseProcessorNumber 2 -MaxProcessors 2 -EA Stop
+            $script:ok++
+        } catch { $script:skip++ }
+    }
+}
+
+Sec 'UDP: fewer NDIS filters on the NIC (QoS untouched)'
+foreach ($a in $allPhys) {
+    foreach ($c in 'ms_lltdio', 'ms_rspndr', 'ms_lldp', 'ms_implat') {
+        $bn = Get-NetAdapterBinding -Name $a.Name -ComponentID $c -EA SilentlyContinue
+        if ($bn -and $bn.Enabled) {
+            try { Disable-NetAdapterBinding -Name $a.Name -ComponentID $c -EA Stop; $bk["bind|$($a.Name)|$c"] = 1; $script:ok++ } catch { $script:skip++ }
+        }
+    }
+}
+
+Sec 'UDP: background discovery chatter (SSDP / UPnP / WS-Discovery)'
+Set-Svc (('SSDPSRV|upnphost|FDResPub|fdPHost') -split '\|') 4
+
+# ---------- 10.7) EXTRA PASS: more net speed + lower latency + display smoothness ----------
+# NO QoS here: nothing below touches Psched / DSCP / TOS / 802.1p / reserved bandwidth / ms_pacer. Every value is saved to backup.json, so -Undo restores it.
+Sec 'MAX NET: TCP globals (netsh)'
+$net3 = @(
+ 'tcp set global autotuninglevel=normal|tcp set global autotuninglevel=normal',
+ 'tcp set global fastopen=enabled|tcp set global fastopen=default',
+ 'tcp set global fastopenfallback=enabled|tcp set global fastopenfallback=default',
+ 'tcp set global pacingprofile=off|tcp set global pacingprofile=off',
+ 'tcp set global ecncapability=disabled|tcp set global ecncapability=default',
+ 'tcp set global nonsackrttresiliency=disabled|tcp set global nonsackrttresiliency=default'
+)
+foreach ($pair in $net3) {
+    $do, $undoCmd = $pair -split '\|'
+    $x = $do -split ' '; & netsh int @x 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { $bk["cmd|$do"] = $undoCmd; $script:ok++ } else { $script:skip++ }
+}
+# Bigger first burst (10 -> 16 segments), no slow-start restart after idle, force window scaling (faster downloads / quicker recovery after a pause)
+$tcpc2 = [ordered]@{ InitialCongestionWindowMss=16; CwndRestart='False'; ForceWS='Enabled' }
+foreach ($k in $tcpc2.Keys) {
+    $h = @{ SettingName = 'InternetCustom' }; $h[$k] = $tcpc2[$k]
+    try { Set-NetTCPSetting @h -EA Stop; $bk['tcpcustom'] = 1; $script:ok++ } catch { $script:skip++ }
+}
+
+Sec 'MAX NET: TCP/IP + AFD registry'
+Import-Reg @'
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters]
+"Tcp1323Opts"=dword:00000001
+"SackOpts"=dword:00000001
+"TcpMaxDupAcks"=dword:00000002
+"DefaultTTL"=dword:00000040
+"EnablePMTUDiscovery"=dword:00000001
+"EnablePMTUBHDetect"=dword:00000000
+"EnableConnectionRateLimiting"=dword:00000000
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\AFD\Parameters]
+"DoNotHoldNicBuffers"=dword:00000001
+"DynamicSendBufferDisable"=dword:00000000
+'@
+
+Sec 'MAX NET: NIC buffers / interrupt delay'
+# RX/TX buffers are only RAISED (never lowered); the driver rejects a value above its own maximum and that value is simply skipped
+$nic5 = @{ '*ReceiveBuffers'=512; '*TransmitBuffers'=256; 'TxIntDelay'=0; 'RxIntDelay'=0; 'TxAbsIntDelay'=0; 'RxAbsIntDelay'=0
+           '*PMWiFiRekeyOffload'=0; '*PacketCoalescing'=0; 'PacketCoalescing'=0 }
+foreach ($a in $adapters) {
+    foreach ($p in Get-NetAdapterAdvancedProperty -Name $a.Name -AllProperties -EA SilentlyContinue) {
+        $kw = $p.RegistryKeyword
+        if (-not $kw -or -not $nic5.ContainsKey($kw)) { continue }
+        if ($kw -like '*Buffers') {
+            $curV = 0; [void][int]::TryParse("$($p.RegistryValue | Select-Object -First 1)", [ref]$curV)
+            if ($curV -ge $nic5[$kw]) { continue }
+        }
+        try {
+            $id = "nic|$($a.Name)|$kw"
+            if (-not $bk.ContainsKey($id)) { $bk[$id] = @($p.RegistryValue) }
+            $p | Set-NetAdapterAdvancedProperty -RegistryValue "$($nic5[$kw])" -NoRestart -EA Stop
+            $script:ok++
+        } catch { $script:skip++ }
+    }
+}
+
+Sec 'MAX NET: fast DNS (optional, see $FastDns)'
+if (@($FastDns).Count) {
+    foreach ($a in $adapters) {
+        try {
+            $id = "dns|$($a.Name)"
+            if (-not $bk.ContainsKey($id)) {
+                $ns = ''
+                try { $ns = "$((Get-ItemProperty -LiteralPath "$svc\Tcpip\Parameters\Interfaces\$($a.InterfaceGuid)" -EA Stop).NameServer)" } catch {}
+                $bk[$id] = @{ Static = $ns }    # empty = it was automatic (DHCP) before
+            }
+            Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @($FastDns) -EA Stop
+            $script:ok++
+        } catch { $script:skip++ }
+    }
+}
+
+Sec 'MAX LATENCY: display / DWM / camera smoothness'
+Import-Reg @'
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\Dwm]
+"OverlayTestMode"=dword:00000005
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize]
+"EnableTransparency"=dword:00000000
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced]
+"TaskbarAnimations"=dword:00000000
+[HKEY_CURRENT_USER\Control Panel\Mouse]
+"MouseHoverTime"="10"
+'@
+# OverlayTestMode=5 turns off Multi-Plane Overlay (MPO): fixes frame-pacing hitches / flicker on many NVIDIA + AMD drivers
+# NVMe: no deep idle power state (removes the wake-up stall on the first read after idle)
+if (Test-Path -LiteralPath "$svc\stornvme") { Set-Reg "$svc\stornvme\Parameters\Device" IdlePowerMode 0 }
+
+Sec 'MAX LATENCY: boot / timer switches'
+if ($HypervisorOff) { Set-Bcd hypervisorlaunchtype off }
+
+Sec 'LOW INPUT LAG: MMCSS scheduling for input / display path'
+Import-Reg @'
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Window Manager]
+"Scheduling Category"="High"
+"SFIO Priority"="High"
+"Priority"=dword:00000006
+"GPU Priority"=dword:00000008
+"Background Only"="False"
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\DisplayPostProcessing]
+"Scheduling Category"="High"
+"SFIO Priority"="High"
+"Priority"=dword:00000008
+"GPU Priority"=dword:00000008
+"Background Only"="False"
+'@
 
 # ---------- 11) SOCD: opposite keys pressed together (e.g. A+D, W+S) ----------
 Sec 'SOCD (opposite keys pressed together)'
@@ -1453,6 +1856,397 @@ try {
     $bk['socd'] = 1; $script:ok++
     Write-Host ("  SOCD ready: {0} | mode {1} | on/off key {2}" -f (@($SocdPairs) -join '  '), $SocdMode, $(if ($SocdToggle) { $SocdToggle } else { '-' })) -F DarkGray
 } catch { $script:skip++; Write-Host "Failed to set up SOCD: $($_.Exception.Message)" -F Yellow }
+
+# ---------- 12) RAM cleaner: every 1 minute, hidden background task (like SOCD) ----------
+Sec 'RAM cleaner (background task)'
+$ramCs = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace Seek
+{
+    // Smooth background RAM cleaner. Hitching only happens when pages a program is USING get emptied,
+    // so: busy programs, the window you are using and the game are left alone; idle apps are emptied;
+    // low-priority standby pages are dropped only when free RAM is short. Runs at lowest CPU/IO/memory
+    // priority and spreads the work out in tiny steps.
+    public static class RamClean
+    {
+        [DllImport("ntdll.dll")] static extern int RtlAdjustPrivilege(int priv, bool enable, bool currentThread, out bool old);
+        [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int cls, long[] info, int len, out int ret);
+        [DllImport("ntdll.dll")] static extern int NtSetSystemInformation(int cls, ref int info, int len);
+        [DllImport("psapi.dll")] static extern bool EmptyWorkingSet(IntPtr h);
+        [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+        [DllImport("kernel32.dll")] static extern bool SetPriorityClass(IntPtr h, uint cls);
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out int pid);
+
+        static readonly string[] Always = new string[] {
+            "idle", "system", "registry", "smss", "csrss", "wininit", "services", "lsass", "winlogon",
+            "dwm", "explorer", "audiodg", "fontdrvhost", "memory compression", "msmpeng", "ctfmon", "sihost"
+        };
+
+        static bool IsProtected(string name, string[] protect)
+        {
+            for (int i = 0; i < Always.Length; i++)
+                if (string.Equals(name, Always[i], StringComparison.OrdinalIgnoreCase)) return true;
+            for (int i = 0; i < protect.Length; i++)
+            {
+                string p = protect[i].Trim();
+                if (p.Length == 0) continue;
+                if (p.EndsWith("*"))
+                {
+                    if (name.StartsWith(p.Substring(0, p.Length - 1), StringComparison.OrdinalIgnoreCase)) return true;
+                }
+                else if (string.Equals(name, p, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        static int ForegroundPid()
+        {
+            try
+            {
+                int pid;
+                IntPtr w = GetForegroundWindow();
+                if (w == IntPtr.Zero) return -1;
+                GetWindowThreadProcessId(w, out pid);
+                return pid;
+            }
+            catch { return -1; }
+        }
+
+        // Standby list purge, LOW priority pages only (command 5), and only when RAM is actually short.
+        static void MaybePurge(int freeBelowMB, int standbyAboveMB)
+        {
+            if (!Environment.Is64BitProcess) return;
+            long[] b = new long[22];   // SYSTEM_MEMORY_LIST_INFORMATION (22 x 8 bytes)
+            int ret;
+            if (NtQuerySystemInformation(80, b, b.Length * 8, out ret) != 0) return;
+            long freeMB = (b[0] + b[1]) * 4096L / (1024L * 1024L);
+            long standPages = 0;
+            for (int i = 5; i < 13; i++) standPages += b[i];
+            long standMB = standPages * 4096L / (1024L * 1024L);
+            if (freeMB < freeBelowMB && standMB > standbyAboveMB)
+            {
+                int cmd = 5;   // MemoryPurgeLowPriorityStandbyList
+                NtSetSystemInformation(80, ref cmd, 4);
+            }
+        }
+
+        static void Pass(string[] protect, int freeBelowMB, int standbyAboveMB, Dictionary<int, double> prev)
+        {
+            int fg = ForegroundPid();
+            int self = Process.GetCurrentProcess().Id;
+            Dictionary<int, double> now = new Dictionary<int, double>();
+            Process[] list = Process.GetProcesses();
+            int done = 0;
+            foreach (Process p in list)
+            {
+                try
+                {
+                    int pid = p.Id;
+                    if (pid <= 4 || pid == self) continue;
+                    if (IsProtected(p.ProcessName, protect)) continue;
+                    double cpu;
+                    try { cpu = p.TotalProcessorTime.TotalMilliseconds; } catch { continue; }
+                    now[pid] = cpu;
+                    if (pid == fg) continue;                               // the window you are using right now
+                    double before;
+                    if (!prev.TryGetValue(pid, out before)) continue;      // first sight: only record it
+                    if (cpu - before > 400) continue;                      // was busy this minute: pages are hot, leave it
+                    if (p.WorkingSet64 < 48L * 1024L * 1024L) continue;    // too small to matter
+                    if (done >= 40) continue;                              // never do a huge batch in one go
+                    IntPtr h = OpenProcess(0x0500, false, pid);            // SET_QUOTA | QUERY_INFORMATION
+                    if (h != IntPtr.Zero) { EmptyWorkingSet(h); CloseHandle(h); done++; }
+                    Thread.Sleep(15);                                      // one process at a time, no CPU spike
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+            prev.Clear();
+            foreach (KeyValuePair<int, double> kv in now) prev[kv.Key] = kv.Value;
+            MaybePurge(freeBelowMB, standbyAboveMB);
+        }
+
+        public static void Run(int everySec, string[] protect, int freeBelowMB, int standbyAboveMB)
+        {
+            bool old;
+            RtlAdjustPrivilege(20, true, false, out old);   // SeDebugPrivilege
+            RtlAdjustPrivilege(13, true, false, out old);   // SeProfileSingleProcessPrivilege
+            bool bg = false;
+            try { bg = SetPriorityClass(GetCurrentProcess(), 0x00100000u); } catch { }   // background mode: low CPU + I/O + memory priority
+            if (!bg) { try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.Idle; } catch { } }
+            int wait = Math.Max(15, everySec) * 1000;
+            Dictionary<int, double> prev = new Dictionary<int, double>();
+            while (true)
+            {
+                try { Pass(protect, freeBelowMB, standbyAboveMB, prev); } catch { }
+                try { EmptyWorkingSet(Process.GetCurrentProcess().Handle); GC.Collect(); } catch { }
+                Thread.Sleep(wait);
+            }
+        }
+    }
+}
+'@
+$ramTpl = @'
+# RAM cleaner (Seek) - runs hidden via Scheduled Task "SeekRamClean" at logon.
+# Edit the 4 lines below, then run in PowerShell (Admin):  Stop-ScheduledTask SeekRamClean; Start-ScheduledTask SeekRamClean
+$Every   = __EVERY__           # seconds between each clean
+$Protect = '__PROTECT__'       # never touched, e.g. GTA5*;FiveM*
+$FreeMB  = __FREEMB__          # drop low-priority standby only when free RAM (MB) is below this
+$StandMB = __STANDMB__         # ... and standby list (MB) is bigger than this
+
+$log = Join-Path $PSScriptRoot 'ramclean.log'
+try {
+    Add-Type -TypeDefinition ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'SeekRamClean.cs')))
+    [Seek.RamClean]::Run($Every, [string[]]@($Protect -split ';' | Where-Object { $_ }), $FreeMB, $StandMB)
+} catch { "$(Get-Date)  $($_ | Out-String)" | Add-Content -LiteralPath $log }
+
+'@
+try {
+    $ramTn = 'SeekRamClean'
+    $ramPs = $ramTpl.Replace('__EVERY__', "$RamEvery").Replace('__PROTECT__', (@($RamProtect) -join ';')).Replace('__FREEMB__', "$RamFreeBelow").Replace('__STANDMB__', "$RamStandby")
+    Set-Content -LiteralPath "$dir\SeekRamClean.cs" -Value $ramCs -Encoding ASCII -EA Stop
+    Set-Content -LiteralPath "$dir\SeekRamClean.ps1" -Value $ramPs -Encoding ASCII -EA Stop
+    Stop-ScheduledTask -TaskName $ramTn -EA SilentlyContinue; Start-Sleep -Milliseconds 500
+    $rUser = "$env:USERDOMAIN\$env:USERNAME"
+    $rAct = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$dir\SeekRamClean.ps1`""
+    $rTrg = New-ScheduledTaskTrigger -AtLogOn -User $rUser
+    $rPrn = New-ScheduledTaskPrincipal -UserId $rUser -LogonType Interactive -RunLevel Highest
+    $rSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName $ramTn -Action $rAct -Trigger $rTrg -Principal $rPrn -Settings $rSet -Force -EA Stop | Out-Null
+    Start-ScheduledTask -TaskName $ramTn -EA Stop
+    $bk['ramclean'] = 1; $script:ok++
+    Write-Host ("  RAM cleaner ready: every {0}s | protected: {1} | low-priority standby purge only when free < {2} MB" -f $RamEvery, $(if (@($RamProtect).Count) { @($RamProtect) -join ' ' } else { 'none' }), $RamFreeBelow) -F DarkGray
+} catch { $script:skip++; Write-Host "Failed to set up RAM cleaner: $($_.Exception.Message)" -F Yellow }
+
+
+# ---------- 13) X3D CCD split: game on the 3D V-Cache cores, Discord / browser / etc. on the other cores ----------
+Sec 'X3D CCD split (background task)'
+$x3dCs = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+namespace Seek
+{
+    // Dual-chiplet Ryzen X3D (7900X3D / 7950X3D / 9900X3D / 9950X3D): only ONE chiplet has the big 3D V-Cache L3.
+    // This finds that chiplet by L3 size, pins the game to it, and pins the listed background apps (Discord, browser, ...)
+    // to the other chiplet - only while a game is running. When the game closes, those apps get all cores back.
+    public static class X3d
+    {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetLogicalProcessorInformationEx(int relationship, IntPtr buffer, ref int length);
+
+        static string logPath;
+        static void Log(string m)
+        {
+            try { if (logPath != null) File.AppendAllText(logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + m + "\r\n"); } catch { }
+        }
+
+        // Returns { V-Cache cores mask, other cores mask } or null when there is nothing to split (one L3 size only).
+        public static long[] Detect()
+        {
+            if (!Environment.Is64BitProcess) return null;
+            int len = 0;
+            GetLogicalProcessorInformationEx(2, IntPtr.Zero, ref len);   // 2 = RelationCache
+            if (len <= 0) return null;
+            IntPtr buf = Marshal.AllocHGlobal(len);
+            try
+            {
+                if (!GetLogicalProcessorInformationEx(2, buf, ref len)) return null;
+                return Parse(buf, len);
+            }
+            catch { return null; }
+            finally { Marshal.FreeHGlobal(buf); }
+        }
+
+        // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, RelationCache entry: +0 Relationship, +4 Size, +8 Level, +12 CacheSize, +40 GroupMask.Mask, +48 GroupMask.Group
+        public static long[] Parse(IntPtr buf, int len)
+        {
+            List<long> masks = new List<long>();
+            List<long> sizes = new List<long>();
+            int off = 0;
+            while (off + 56 <= len)
+            {
+                int rel = Marshal.ReadInt32(buf, off);
+                int size = Marshal.ReadInt32(buf, off + 4);
+                if (size <= 0) break;
+                if (rel == 2 && Marshal.ReadByte(buf, off + 8) == 3)
+                {
+                    long cacheSize = (long)(uint)Marshal.ReadInt32(buf, off + 12);
+                    long mask = Marshal.ReadInt64(buf, off + 40);
+                    int group = Marshal.ReadInt16(buf, off + 48);
+                    if (group == 0 && mask != 0) { masks.Add(mask); sizes.Add(cacheSize); }
+                }
+                off += size;
+            }
+            if (masks.Count < 2) return null;
+            long max = 0, min = long.MaxValue;
+            for (int i = 0; i < sizes.Count; i++)
+            {
+                if (sizes[i] > max) max = sizes[i];
+                if (sizes[i] < min) min = sizes[i];
+            }
+            if (max == min) return null;
+            long cache = 0, other = 0;
+            for (int i = 0; i < sizes.Count; i++)
+            {
+                if (sizes[i] == max) cache |= masks[i]; else other |= masks[i];
+            }
+            return new long[] { cache, other };
+        }
+
+        static Regex[] Compile(string[] pats)
+        {
+            List<Regex> r = new List<Regex>();
+            for (int i = 0; i < pats.Length; i++)
+            {
+                string p = pats[i].Trim();
+                if (p.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) p = p.Substring(0, p.Length - 4);
+                if (p.Length == 0) continue;
+                r.Add(new Regex("^" + Regex.Escape(p).Replace("\\*", ".*") + "$", RegexOptions.IgnoreCase));
+            }
+            return r.ToArray();
+        }
+
+        static bool Any(Regex[] r, string name)
+        {
+            for (int i = 0; i < r.Length; i++) if (r[i].IsMatch(name)) return true;
+            return false;
+        }
+
+        static bool Pin(Process p, long mask, Dictionary<int, bool> failed)
+        {
+            try
+            {
+                if ((long)p.ProcessorAffinity == mask) return true;
+                p.ProcessorAffinity = (IntPtr)mask;
+                return true;
+            }
+            catch
+            {
+                int id = 0;
+                try { id = p.Id; } catch { }
+                if (!failed.ContainsKey(id)) { failed[id] = true; Log("could not set affinity (access denied?) on pid " + id); }
+                return false;
+            }
+        }
+
+        public static void Run(int every, string[] game, string[] other, string log)
+        {
+            logPath = log;
+            long[] t = Detect();
+            if (t == null) { Log("no 3D V-Cache split found on this CPU - nothing to do"); return; }
+            long cache = t[0], freq = t[1], all = cache | freq;
+            Log("V-Cache cores mask 0x" + cache.ToString("X") + " | other cores mask 0x" + freq.ToString("X"));
+            Regex[] g = Compile(game);
+            Regex[] o = Compile(other);
+            Dictionary<int, bool> moved = new Dictionary<int, bool>();
+            Dictionary<int, bool> failed = new Dictionary<int, bool>();
+            bool wasUp = false;
+            int wait = Math.Max(1, every) * 1000;
+            while (true)
+            {
+                try
+                {
+                    Process[] list = Process.GetProcesses();
+                    List<Process> games = new List<Process>();
+                    List<Process> others = new List<Process>();
+                    foreach (Process p in list)
+                    {
+                        string n;
+                        try { n = p.ProcessName; } catch { continue; }
+                        if (Any(g, n)) games.Add(p);
+                        else if (Any(o, n)) others.Add(p);
+                    }
+                    if (games.Count > 0)
+                    {
+                        foreach (Process p in games) Pin(p, cache, failed);
+                        foreach (Process p in others)
+                        {
+                            if (Pin(p, freq, failed)) { try { moved[p.Id] = true; } catch { } }
+                        }
+                        if (!wasUp)
+                        {
+                            wasUp = true;
+                            Log("game running (" + games.Count + " process) -> V-Cache cores; " + others.Count + " background process -> other cores");
+                        }
+                    }
+                    else if (wasUp)
+                    {
+                        wasUp = false;
+                        foreach (Process p in list)
+                        {
+                            try { if (moved.ContainsKey(p.Id)) Pin(p, all, failed); } catch { }
+                        }
+                        moved.Clear();
+                        failed.Clear();
+                        Log("game closed -> background apps have all cores again");
+                    }
+                    foreach (Process p in list) { try { p.Dispose(); } catch { } }
+                }
+                catch { }
+                Thread.Sleep(wait);
+            }
+        }
+    }
+}
+'@
+$x3dTpl = @'
+# X3D CCD split (Seek) - runs hidden via Scheduled Task "SeekX3d" at logon. Does nothing on CPUs that are not dual-chiplet X3D.
+# Edit the 3 lines below, then run in PowerShell (Admin):  Stop-ScheduledTask SeekX3d; Start-ScheduledTask SeekX3d
+$Every = __EVERY__             # seconds between checks
+$Game  = '__GAME__'            # run ONLY on the 3D V-Cache cores
+$Other = '__OTHER__'           # moved to the other cores while a game from $Game is running
+
+$log = Join-Path $PSScriptRoot 'x3d.log'
+try {
+    Add-Type -TypeDefinition ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'SeekX3d.cs')))
+    [Seek.X3d]::Run($Every, [string[]]@($Game -split ';' | Where-Object { $_ }), [string[]]@($Other -split ';' | Where-Object { $_ }), $log)
+} catch { "$(Get-Date)  $($_ | Out-String)" | Add-Content -LiteralPath $log }
+
+'@
+if ($X3dEnable) {
+    if ($cpuName -notmatch 'X3D') {
+        Write-Host "  X3D split skipped: this CPU is not an X3D ($cpuName)" -F DarkGray
+    } else {
+        try {
+            Add-Type -TypeDefinition $x3dCs -EA Stop
+            $xt = [Seek.X3d]::Detect()
+            if (-not $xt) {
+                Write-Host '  X3D split skipped: Windows reports one L3 size only (single-chiplet X3D = every core already has the V-Cache, or both chiplets have it) - nothing to split' -F DarkGray
+            } else {
+                $xv = (0..63 | Where-Object { ($xt[0] -shr $_) -band 1 }) -join ','
+                $xf = (0..63 | Where-Object { ($xt[1] -shr $_) -band 1 }) -join ','
+                $x3dTn = 'SeekX3d'
+                $x3dPs = $x3dTpl.Replace('__EVERY__', "$X3dEvery").Replace('__GAME__', (@($X3dGame) -join ';')).Replace('__OTHER__', (@($X3dOther) -join ';'))
+                Set-Content -LiteralPath "$dir\SeekX3d.cs" -Value $x3dCs -Encoding ASCII -EA Stop
+                Set-Content -LiteralPath "$dir\SeekX3d.ps1" -Value $x3dPs -Encoding ASCII -EA Stop
+                Stop-ScheduledTask -TaskName $x3dTn -EA SilentlyContinue; Start-Sleep -Milliseconds 500
+                $xUser = "$env:USERDOMAIN\$env:USERNAME"
+                $xAct = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$dir\SeekX3d.ps1`""
+                $xTrg = New-ScheduledTaskTrigger -AtLogOn -User $xUser
+                $xPrn = New-ScheduledTaskPrincipal -UserId $xUser -LogonType Interactive -RunLevel Highest
+                $xSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+                Register-ScheduledTask -TaskName $x3dTn -Action $xAct -Trigger $xTrg -Principal $xPrn -Settings $xSet -Force -EA Stop | Out-Null
+                Start-ScheduledTask -TaskName $x3dTn -EA Stop
+                $bk['x3d'] = 1; $script:ok++
+                Write-Host ("  X3D split ready: {0} -> V-Cache cores [{1}] | background apps -> other cores [{2}]" -f (@($X3dGame) -join ' '), $xv, $xf) -F DarkGray
+            }
+        } catch { $script:skip++; Write-Host "Failed to set up X3D split: $($_.Exception.Message)" -F Yellow }
+    }
+}
+
 
 Sec $null
 Save-Bk
