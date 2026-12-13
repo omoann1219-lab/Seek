@@ -720,37 +720,6 @@ foreach ($e in $fm) {
     } else { Set-Reg "$ifeo\$($e.Name)\PerfOptions" PagePriority 5 }
 }
 
-# ---------- 7b) CitizenFX.ini (FiveM game config: input + renderer latency settings) ----------
-Sec 'CitizenFX.ini (FiveM)'
-$cfxIni = Get-ChildItem "$env:LOCALAPPDATA\FiveM" -Recurse -Filter 'citizenfx.ini' -EA SilentlyContinue | Select-Object -First 1
-if ($cfxIni) {
-    # IVPath / SavedBuildNumber / DefaultBuild are left alone: they're machine-specific (GTA V install path)
-    # and version-specific (FiveM's own cached build tracking) - forcing them here could point at the wrong
-    # game folder or pin a stale build after FiveM updates itself.
-    Set-Ini $cfxIni.FullName 'Game'     'UpdateChannel'                'beta'
-    Set-Ini $cfxIni.FullName 'Game'     'PoolSizesIncrease'            '{"TxdStore":26000}'
-    Set-Ini $cfxIni.FullName 'Game'     'PureLevel'                    '2'
-    Set-Ini $cfxIni.FullName 'Input'    'UseRawInput'                  '1'
-    Set-Ini $cfxIni.FullName 'Input'    'DisableMouseSmoothing'        '1'
-    Set-Ini $cfxIni.FullName 'Input'    'DisableControllerDeadzone'    '1'
-    Set-Ini $cfxIni.FullName 'Input'    'LockMouseToWindow'            '1'
-    Set-Ini $cfxIni.FullName 'Input'    'RawInputBufferSize'           '512'
-    Set-Ini $cfxIni.FullName 'Input'    'RawInputBufferFlush'          '1'
-    Set-Ini $cfxIni.FullName 'Input'    'EnableLowLatencyInput'        '1'
-    Set-Ini $cfxIni.FullName 'Input'    'DisableKeyboardDebounce'      '1'
-    Set-Ini $cfxIni.FullName 'Renderer' 'DisableVSync'                 '1'
-    Set-Ini $cfxIni.FullName 'Renderer' 'ForceRenderAheadLimit'        '0'
-    Set-Ini $cfxIni.FullName 'Renderer' 'SwapChainUseWaitableSwapChain' '1'
-    Set-Ini $cfxIni.FullName 'Renderer' 'EnableFramePacing'            '0'
-    Set-Ini $cfxIni.FullName 'Renderer' 'EnableTripleBuffering'        '0'
-    Set-Ini $cfxIni.FullName 'Renderer' 'DisableLatencyLimiter'        '1'
-    Set-Ini $cfxIni.FullName 'Renderer' 'WaitForVBlank'                '0'
-    Set-Ini $cfxIni.FullName 'Renderer' 'ReduceInputLatency'           '1'
-    Set-Ini $cfxIni.FullName 'Renderer' 'ImmediatePresent'             '1'
-    Set-Ini $cfxIni.FullName 'Renderer' 'DisableOcclusionQueries'      '1'
-    Write-Host "  citizenfx.ini: $($cfxIni.FullName)" -F DarkGray
-} else { $script:skip++; Write-Host '  citizenfx.ini not found under %LOCALAPPDATA%\FiveM (run FiveM once first)' -F Yellow }
-
 # ---------- 8) Services: reduce background work (skips ones the PC does not have) ----------
 Sec 'Background services'
 $svcOff = ('DiagTrack|dmwappushservice|DcpSvc|RetailDemo|MapsBroker|WpcMonSvc|PhoneSvc|SEMgrSvc|WalletService|lfsvc|TrkWks|WMPNetworkSvc|AJRouter|diagsvc|WdiServiceHost|WdiSystemHost|PcaSvc|WerSvc|' +
