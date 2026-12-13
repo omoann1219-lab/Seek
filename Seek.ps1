@@ -10,7 +10,7 @@
 param([switch]$Undo, [switch]$KeepExisting)
 
 # ---- edit here: link to the main script (same repo, file SeekCore.ps1) ----
-$CoreUrl = 'https://raw.githubusercontent.com/omoann1219-lab/Seek/main/SeekCore.ps1'
+$CoreUrl = 'https://raw.githubusercontent.com/omoann1219-lab/main/SeekCore.ps1'
 # ---------------------------------------------------------------------------
 
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
