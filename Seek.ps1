@@ -7,10 +7,11 @@
 #   powershell -NoP -EP Bypass -C "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/omoann1219-lab/Seek/main/Seek.ps1))) -Undo"
 # Keep existing values:
 #   powershell -NoP -EP Bypass -C "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/omoann1219-lab/Seek/main/Seek.ps1))) -KeepExisting"
-param([switch]$Undo, [switch]$KeepExisting)
+param([switch]$Undo, [switch]$KeepExisting, [string]$Key = '')
 
 # ---- edit here: link to the main script (same repo, file SeekCore.ps1) ----
 $CoreUrl = 'https://raw.githubusercontent.com/omoann1219-lab/Seek/main/SeekCore.ps1'
+$RevokedUrl = 'https://raw.githubusercontent.com/omoann1219-lab/Seek/main/revoked.txt'   # optional: keys to block, one per line
 # ---------------------------------------------------------------------------
 
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
@@ -23,6 +24,48 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { Write-Host
 $doUndo = ($Undo.IsPresent -or "$env:SEEK" -match 'undo')
 $doKeep = ($KeepExisting.IsPresent -or "$env:SEEK" -match 'keep')
 $env:SEEK = $null
+
+# ---- if started from PowerShell ISE (no real console), reopen in a normal PowerShell window so the key prompt stays on screen ----
+if ($Host.Name -match 'ISE' -and $PSCommandPath) {
+    $sw0 = ''; if ($doUndo) { $sw0 += ' -Undo' }; if ($doKeep) { $sw0 += ' -KeepExisting' }; if ($Key) { $sw0 += " -Key `"$Key`"" }
+    try { Start-Process -FilePath "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -NoExit -File `"$PSCommandPath`"$sw0" }
+    catch { Write-Host "Cannot open a console window: $($_.Exception.Message)" -F Red }
+    return
+}
+
+# ---- license key gate: stays on this screen until a valid key is typed (-Undo does not need a key) ----
+# Keys are made by the generator page. Each key carries its own check digits, so no list has to be uploaded.
+# Optional: put a key in revoked.txt (repo root, one per line) to block it.
+$KeySalt = 'seekshop-v1-salt'    # must be the same as SALT in the generator page
+if (-not $doUndo) {
+    function Get-Sha([string]$s) { $h = [Security.Cryptography.SHA256]::Create(); (($h.ComputeHash([Text.Encoding]::UTF8.GetBytes($s)) | ForEach-Object { $_.ToString('x2') }) -join '') }
+    function Test-Key([string]$k) {
+        if ($k -match '^seekshop-(\d{6})(\d{4})$') { $p = $Matches[1]; $c = $Matches[2] } else { return $false }
+        $n = [Convert]::ToUInt64((Get-Sha ($KeySalt + $p)).Substring(0, 8), 16)
+        return (('{0:D4}' -f [int]($n % 10000)) -eq $c)
+    }
+    $revoked = @()
+    try {
+        $sep = '?'; if ($RevokedUrl -match '\?') { $sep = '&' }
+        $raw = [string](Invoke-RestMethod -Uri ($RevokedUrl + $sep + 't=' + [DateTime]::UtcNow.Ticks) -UseBasicParsing -Headers @{ 'Cache-Control' = 'no-cache' } -ErrorAction Stop)
+        $revoked = @([regex]::Matches($raw.ToLower(), 'seekshop-\d{10}') | ForEach-Object { $_.Value })
+    } catch {}
+    try { Clear-Host } catch {}
+    Write-Host ''
+    Write-Host '  ===== PC Tuning By Seek =====' -F Cyan
+    Write-Host '  Type your license key and press Enter  (type exit to quit)' -F DarkGray
+    while ($true) {
+        if ($Key) { $k = $Key; $Key = '' }
+        else { Write-Host ''; $k = Read-Host '  Key' }
+        $k = "$k".Trim().ToLower()
+        if ($k -eq 'exit') { return }
+        if ($k -and (Test-Key $k)) {
+            if ($revoked -contains $k) { Write-Host '  This key has been disabled' -F Red; continue }
+            Write-Host '  Key accepted' -F Green; break
+        }
+        Write-Host '  Invalid key - try again' -F Red
+    }
+}
 
 # ---- download the main script ----
 Write-Host 'Downloading SeekCore.ps1 ...' -F Cyan
