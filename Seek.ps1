@@ -2,15 +2,15 @@
 # Downloads SeekCore.ps1 from your GitHub repo and runs it as Admin (UAC prompt appears by itself).
 #
 # Run (paste into PowerShell / cmd / Win+R):
-#   powershell -NoP -EP Bypass -C "irm https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/Seek.ps1 | iex"
+#   powershell -NoP -EP Bypass -C "irm https://raw.githubusercontent.com/omoann1219-lab/Seek/main/Seek.ps1 | iex"
 # Undo:
-#   powershell -NoP -EP Bypass -C "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/Seek.ps1))) -Undo"
+#   powershell -NoP -EP Bypass -C "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/omoann1219-lab/Seek/main/Seek.ps1))) -Undo"
 # Keep existing values:
-#   powershell -NoP -EP Bypass -C "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/Seek.ps1))) -KeepExisting"
+#   powershell -NoP -EP Bypass -C "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/omoann1219-lab/Seek/main/Seek.ps1))) -KeepExisting"
 param([switch]$Undo, [switch]$KeepExisting)
 
 # ---- edit here: link to the main script (same repo, file SeekCore.ps1) ----
-$CoreUrl = 'https://raw.githubusercontent.com/omoann1219-lab/main/SeekCore.ps1'
+$CoreUrl = 'https://raw.githubusercontent.com/omoann1219-lab/Seek/main/SeekCore.ps1'
 # ---------------------------------------------------------------------------
 
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
